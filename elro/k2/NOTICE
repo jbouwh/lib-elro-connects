@@ -1,0 +1,10 @@
+This package is based on elro-connects-k2-protocol 0.3.0
+https://github.com/ldebruijn/elro-connects-k2-protocol (commit 1052994)
+Licensed under the Apache License 2.0, see LICENSE in this directory.
+
+Changes made for lib-elro-connects:
+- moved to the elro.k2 package
+- name decoding shared with the K1 (elro.utils)
+- added hub.py (written for lib-elro-connects)
+- support for hubs that exchange plain (unobfuscated) JSON
+- debug logging of frames and a warning for unsupported alarm frames
