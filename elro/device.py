@@ -55,7 +55,7 @@ class DeviceType(Enum):
 _TYPE_CODES = {
     code[-3:]: device_type.name
     for device_type in DeviceType
-    for code in device_type._all_values  # pylint: disable=no-member
+    for code in device_type._all_values  # type: ignore[attr-defined]  # pylint: disable=no-member
 }
 
 
