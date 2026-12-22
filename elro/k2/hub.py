@@ -1,0 +1,127 @@
+"""The K2 hub behind the shared interface. Requires Python 3.12."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from elro.device import (
+    ATTR_BATTERY_LEVEL,
+    ATTR_CO2,
+    ATTR_DEVICE_STATE,
+    ATTR_HUMIDITY,
+    ATTR_NAME,
+    ATTR_TEMPERATURE,
+    STATE_UNKNOWN,
+    device_type_name,
+)
+from elro.hub import (
+    DeviceData,
+    DeviceListener,
+    ElroHub,
+    HubConnectionError,
+    UnsupportedError,
+)
+from elro.k2.gateway import K2Gateway
+from elro.k2.models import SubDevice, UpdateSource
+from elro.utils import decode_device_status
+
+# Type codes of K2 devices that the K1 does not know
+K2_TYPES = {
+    "005": "SMOKE_ALARM",
+    "00F": "SMOKE_ALARM",
+    "01A": "SMOKE_ALARM",
+    "025": "SMOKE_ALARM",
+    "006": "GAS_ALARM",
+    "010": "GAS_ALARM",
+    "015": "GAS_ALARM",
+    "017": "GAS_ALARM",
+    "019": "CO_ALARM",
+    "030": "CO_ALARM",
+    "014": "CO_ALARM",  # CO and gas
+    "018": "TEMPERATURE_SENSOR",  # CO2, temperature and humidity
+}
+
+
+def device_data(device: SubDevice) -> DeviceData | None:
+    """Return a K2 sub device in the shared format, None if the type is unknown."""
+    device_type = K2_TYPES.get(device.device_type) or device_type_name(
+        device.device_type
+    )
+    if device_type is None:
+        return None
+    measures = device.temperature_c is not None or device.humidity_pct is not None
+    try:
+        # A temperature sensor status holds no readings on the K2
+        data = decode_device_status(
+            device_type if device_type != "TEMPERATURE_SENSOR" else "",
+            device.raw_status,
+        )
+    except ValueError:
+        # The hub reports "NULL" for a device that is offline
+        data = {ATTR_DEVICE_STATE: STATE_UNKNOWN}
+    else:
+        # The high bit of the battery byte is not part of the level
+        data[ATTR_BATTERY_LEVEL] &= 0x7F
+    data["device_type"] = device_type
+    if measures:
+        data[ATTR_TEMPERATURE] = device.temperature_c
+        data[ATTR_HUMIDITY] = device.humidity_pct
+    if device.co2_ppm is not None:
+        data[ATTR_CO2] = device.co2_ppm
+    if device.nickname:
+        data[ATTR_NAME] = device.nickname
+    return data
+
+
+class K2Hub(ElroHub):
+    """Elro Connects K2 (SF50GA) hub, experimental."""
+
+    supports_push = True
+
+    def __init__(self, host: str, hub_id: str) -> None:
+        """Initialize the hub."""
+        self.gateway = K2Gateway(host, hub_id)
+
+    async def connect(self) -> None:
+        try:
+            await self.gateway.connect()
+        except OSError as err:
+            raise HubConnectionError(f"Cannot open UDP port 1025: {err}") from err
+        if not self.gateway.activated:
+            await self.gateway.disconnect()
+            raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+
+    async def disconnect(self) -> None:
+        await self.gateway.disconnect()
+
+    async def get_devices(self) -> dict[int, DeviceData]:
+        # The activation also keeps the session alive
+        if not await self.gateway.activate():
+            raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        devices = await self.gateway.sync_devices()
+        return {
+            device_id: data
+            for device_id, device in devices.items()
+            if (data := device_data(device)) is not None
+        }
+
+    async def test_alarm(self, device_id: int) -> None:
+        self._action(device_id, "test_action")
+
+    async def silence_alarm(self, device_id: int) -> None:
+        self._action(device_id, "mute_action")
+
+    def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
+        def _update(device_id: int, device: SubDevice, source: UpdateSource) -> None:
+            if (data := device_data(device)) is not None:
+                listener(device_id, data)
+
+        self.gateway.add_update_callback(_update)
+        return lambda: self.gateway.remove_update_callback(_update)
+
+    def _action(self, device_id: int, attribute: str) -> None:
+        device = self.gateway.devices.get(device_id)
+        action = getattr(device.profile, attribute) if device else None
+        if action is None:
+            raise UnsupportedError(f"Device {device_id} does not support this")
+        self.gateway.send_device_action(device_id, action)

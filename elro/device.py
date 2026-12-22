@@ -1,5 +1,7 @@
 """Elro device class models."""
 
+from __future__ import annotations
+
 from enum import Enum
 
 
@@ -49,6 +51,19 @@ class DeviceType(Enum):
         )
 
 
+# The last three characters identify the model, the first one the generation
+_TYPE_CODES = {
+    code[-3:]: device_type.name
+    for device_type in DeviceType
+    for code in device_type._all_values  # pylint: disable=no-member
+}
+
+
+def device_type_name(code: str) -> str | None:
+    """Return the device type of a three or four character type code."""
+    return _TYPE_CODES.get(code[-3:].upper())
+
+
 # Represent alarm device types
 ALARM_CO = "CO_ALARM"
 ALARM_FIRE = "FIRE_ALARM"
@@ -60,6 +75,8 @@ SOCKET = "SOCKET"
 
 # Represent device state attributes
 ATTR_BATTERY_LEVEL = "battery"
+ATTR_CO2 = "co2"
+ATTR_NAME = "name"
 ATTR_DEVICE_TYPE = "device_type"
 ATTR_DEVICE_STATE = "device_state"
 ATTR_DEVICE_VALUE = "device_value"
@@ -98,6 +115,8 @@ DEVICE_STATE = {
     "19": STATE_FIRE_ALARM,
     "22": STATE_FIRE_ALARM,
     "66": STATE_OPEN, # OPEN windows sensor
+    "50": STATE_SILENCE,  # K2
+    "A0": STATE_OPEN,  # K2 door sensor
     "1B": STATE_SILENCE,
     "BB": STATE_TEST_ALARM,
     "55": STATE_ALARM,  # OPEN window sensor

@@ -1,0 +1,59 @@
+"""Both hubs report devices in the same format."""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from elro.command import SILENCE_ALARM, TEST_ALARM, TEST_ALARM_ALT
+from elro.device import device_type_name
+from elro.hub import UnsupportedError
+from elro.k1.hub import K1Hub
+from elro.k2.hub import K2Hub, device_data
+from elro.k2.parser import parse_status_record
+from elro.utils import get_device_states
+
+
+@pytest.mark.parametrize(
+    ("code", "device_type"),
+    [("013", "FIRE_ALARM"), ("0013", "FIRE_ALARM"), ("101", "DOOR_WINDOW_SENSOR")],
+)
+def test_type_codes_are_shared(code, device_type):
+    assert device_type_name(code) == device_type
+
+
+@pytest.mark.parametrize("state", ["AA", "55", "BB", "11"])
+def test_same_status_gives_the_same_data(state):
+    k1 = get_device_states(
+        [{"device_ID": 1, "device_name": "0013", "device_status": f"0457{state}00"}]
+    )[1]
+    del k1["device_status_data"]
+    k2 = device_data(parse_status_record(f"010013{'4'}057{state}00"))
+    assert k2 == k1 | {"device_value": k2["device_value"], "device_value_data": k2["device_value_data"]}
+
+
+async def test_k1_test_alarm_depends_on_the_device_type():
+    hub = K1Hub("192.0.2.1", "ST_1234567890ab")
+    hub.api.async_process_command = AsyncMock()
+    hub._devices = {1: {"device_type": "FIRE_ALARM"}, 2: {"device_type": "CO_ALARM"}}
+    await hub.test_alarm(1)
+    await hub.test_alarm(2)
+    await hub.silence_alarm(2)
+    assert [c.args[0] for c in hub.api.async_process_command.call_args_list] == [
+        TEST_ALARM,
+        TEST_ALARM_ALT,
+        SILENCE_ALARM,
+    ]
+
+
+async def test_k2_actions_come_from_the_device_profile():
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    sent = []
+    hub.gateway.send_device_action = lambda *args: sent.append(args)
+    hub.gateway._devices = {1: parse_status_record("01001340" "57AA00")}
+    await hub.test_alarm(1)
+    await hub.silence_alarm(1)
+    assert sent == [(1, "17000000"), (1, "50000000")]
+    with pytest.raises(UnsupportedError):
+        await hub.test_alarm(9)
+    with pytest.raises(UnsupportedError):
+        await hub.set_name(1, "Kitchen")

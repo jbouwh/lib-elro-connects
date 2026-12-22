@@ -49,6 +49,12 @@ AUCHCRCLO = (
 )
 
 
+def decode_name(name_hex: str) -> str:
+    """Decode a GBK name field, padded with "@" and terminated with "$"."""
+    name = bytes.fromhex(name_hex).decode("gbk", errors="replace")
+    return name[name.rfind("@") + 1 :].split("$")[0]
+
+
 def get_string_from_ascii(input_string):
     """
     This function is reversed engineered and translated to python
@@ -61,9 +67,7 @@ def get_string_from_ascii(input_string):
         if len(input_string) != 32:
             raise ValueError("input {} has not the required length of 32.")
 
-        byt = bytearray.fromhex(input_string)
-        name = "".join(map(chr, byt))
-        name = name.replace("@", "").replace("$", "")
+        name = decode_name(input_string)
     except ValueError as error:
         raise error
 
@@ -280,36 +284,55 @@ def set_device_name(argv: dict) -> None:
         raise ValueError("Value for device_name is not set!")
 
 
+def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
+    """Decode an 8 character status, which K1 and K2 hubs share.
+
+    The status is SSBBXXVV: signal, battery, device state and device value.
+    A temperature sensor holds its temperature and humidity in XXVV.
+    """
+    device_state = status[4:6].upper()
+    device_value = int(status[6:8], 16)
+    if device_state == "AA" and device_type != DeviceType.DOOR_WINDOW_SENSOR.name:
+        state = STATE_NORMAL
+    else:
+        # return hex device state if it is not known
+        state = DEVICE_STATE.get(device_state, device_state)
+    data = {
+        "device_type": device_type,
+        "signal": int(status[0:2], 16),
+        "battery": int(status[2:4], 16),
+        "device_state": state,
+        # return hex device value if it is not known
+        "device_value": DEVICE_VALUE.get(device_value, hex(device_value)),
+        "device_value_data": device_value,
+    }
+    if device_type == DeviceType.TEMPERATURE_SENSOR.name:
+        data.update(_temperature_sensor_state(status))
+    return data
+
+
+def _temperature_sensor_state(device_status: str) -> dict[str, Any]:
+    """Get the temperature and humidity of a temperature sensor.
+
+    Based on THCheckDetailActivity in the Siterwell app, the status is
+    SSBBTTHH, with the temperature (TT) as a signed byte in degrees Celsius
+    and the relative humidity (HH) in %. Out of range values mean offline.
+    """
+    temperature = int(device_status[4:6], 16)
+    if temperature >= 0x80:
+        temperature -= 0x100
+    humidity = int(device_status[6:8], 16)
+    if not -40 <= temperature <= 100 or humidity > 100:
+        return {ATTR_DEVICE_STATE: STATE_OFFLINE}
+    return {
+        ATTR_DEVICE_STATE: STATE_NORMAL,
+        ATTR_TEMPERATURE: temperature,
+        ATTR_HUMIDITY: humidity,
+    }
+
+
 def get_device_states(content: list) -> dict[str, Any]:
     """Return device states."""
-
-    def _device_state(device_state: str, device_type: str) -> str:
-        """Get the correct device state for door contacts"""
-        if device_state=="AA" and device_type != DeviceType.DOOR_WINDOW_SENSOR.name:
-            return STATE_NORMAL
-        return DEVICE_STATE.get(
-            device_state, device_state
-        )
-
-    def _temperature_sensor_state(device_status: str) -> dict[str, Any]:
-        """Get the temperature and humidity of a temperature sensor.
-
-        Based on THCheckDetailActivity in the Siterwell app, the status is
-        SSBBTTHH, with the temperature (TT) as a signed byte in degrees Celsius
-        and the relative humidity (HH) in %. Out of range values mean offline.
-        """
-        temperature = int(device_status[4:6], 16)
-        if temperature >= 0x80:
-            temperature -= 0x100
-        humidity = int(device_status[6:8], 16)
-        if not -40 <= temperature <= 100 or humidity > 100:
-            return {ATTR_DEVICE_STATE: STATE_OFFLINE}
-        return {
-            ATTR_DEVICE_STATE: STATE_NORMAL,
-            ATTR_TEMPERATURE: temperature,
-            ATTR_HUMIDITY: humidity,
-        }
-
     return_dict = {}
     for hexdata in content:
         try:
@@ -317,26 +340,9 @@ def get_device_states(content: list) -> dict[str, Any]:
         except ValueError:
             # Unsupported record, skip and continue silently
             continue
-        device_state = hexdata["device_status"][4:6]
-        device_value_data = int(hexdata["device_status"][6:8], 16)
-        return_dict[hexdata["device_ID"]] = {
-            "device_type": device_type,
-            "signal": int(hexdata["device_status"][0:2], 16),
-            "battery": int(hexdata["device_status"][2:4], 16),
-            "device_state": _device_state(
-                device_state, device_type
-            ),  # return hex device state if it is not known
-            "device_value": DEVICE_VALUE.get(
-                device_value_data, hex(device_value_data)
-            ),  # return hex device value if it is not known
-            "device_status_data": hexdata,
-            "device_value_data": device_value_data,
-        }
-        if device_type == DeviceType.TEMPERATURE_SENSOR.name:
-            # The status holds the temperature and humidity, not a device state
-            return_dict[hexdata["device_ID"]].update(
-                _temperature_sensor_state(hexdata["device_status"])
-            )
+        return_dict[hexdata["device_ID"]] = decode_device_status(
+            device_type, hexdata["device_status"]
+        ) | {"device_status_data": hexdata}
     return return_dict
 
 

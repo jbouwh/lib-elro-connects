@@ -36,9 +36,9 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/jbouwh/lib-elro-connects",
     # package_dir={"": ""},
-    packages=find_packages(where="elro"),
+    packages=find_packages(include=["elro", "elro.*"]),
     # Mark the package as typed (PEP 561)
-    package_data={"elro": ["py.typed"]},
+    package_data={"elro": ["py.typed"], "elro.k2": ["py.typed", "LICENSE", "NOTICE"]},
     data_files=[
         (
             "share/lib-elro-connects",

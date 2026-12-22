@@ -64,13 +64,13 @@ class SocketDemo(K1):
 
 
 if __name__ == "__main__":
-    # argv: 1=IP_ADDRESS, 2=API_KEY, 3=device_id, 4=command_hex (0100=off, 0101=on)
+    # argv: 1=IP_ADDRESS, 2=CONNECTOR_ID (ST_xxxxxxxxxx), 3=device_id, 4=command_hex (0100=off, 0101=on)
     if len(sys.argv) == 1:
         print(
             f"Elro Connects socket test util.\n"
-            f"Query only:\n{sys.argv[0]} ip-adress api-key\n\n"
+            f"Query only:\n{sys.argv[0]} ip-adress connector-id\n\n"
             f"Execute a command (0100=off, 0101=on):\n{sys.argv[0]} "
-            "ip-adress api-key device_id command_hex"
+            "ip-adress connector-id device_id command_hex"
         )
         sys.exit(0)
     ARG_DEVICE_ID = int(sys.argv[3]) if len(sys.argv) > 3 else None
