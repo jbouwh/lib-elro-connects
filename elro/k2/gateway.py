@@ -235,8 +235,9 @@ class K2Gateway:
         self._open_queries: dict[
             int, tuple[int, float, asyncio.Future[None], str | None]
         ] = {}
-        # The last reply per slot, to recognise a retransmission of it
-        self._last_replies: dict[int, tuple[tuple[Any, ...], float]] = {}
+        # Recent replies per slot with the time they are forgotten, to recognise
+        # retransmissions
+        self._recent_replies: dict[int, dict[tuple[Any, ...], float]] = {}
         self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
@@ -1119,15 +1120,18 @@ class K2Gateway:
         """
         if (msg_id := msg.get("msg_ID")) is None:
             return False
-        frame = tuple(
-            msg.get(key)
-            for key in ("data_str1", "data_str2", "rev_str1", "rev_str2")
-        )
-        frame = (msg_id, *frame)
+        keys = ("data_str1", "data_str2", "rev_str1", "rev_str2")
+        frame = (msg_id, *(msg.get(key) for key in keys))
         now = time.monotonic()
-        last = self._last_replies.get(sub_id)
-        self._last_replies[sub_id] = (frame, now + _SUB_INFO_REPLY_WINDOW)
-        return last is not None and last[0] == frame and now < last[1]
+        recent = {
+            known: until
+            for known, until in self._recent_replies.get(sub_id, {}).items()
+            if now < until
+        }
+        repeated = frame in recent
+        recent[frame] = now + _SUB_INFO_REPLY_WINDOW
+        self._recent_replies[sub_id] = recent
+        return repeated
 
     def _on_sub_device_info(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 66 sub-device info response.
