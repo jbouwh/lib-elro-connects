@@ -284,9 +284,7 @@ def test_short_thermostat_status_keeps_the_temperature():
     record = "01" + "0215" + "4" + "0" + "57" + "54" + "52"
     existing = parse_status_record(record)
 
-    device = parse_sub_device_info_response(
-        frame(66, "00010215", "045754"), existing
-    )
+    device = parse_sub_device_info_response(frame(66, "00010215", "045754"), existing)
 
     assert existing.temperature_c is not None
     assert device.temperature_c == existing.temperature_c
