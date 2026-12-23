@@ -54,7 +54,6 @@ from elro.k2.models import (
 from elro.k2.parser import (
     decode_co2_th_measurement,
     decode_device_name,
-    decode_thermostat_status,
     parse_add_sub_device,
     parse_gateway_info,
     parse_push_update,
@@ -100,7 +99,8 @@ def _carry_forward(existing: SubDevice | None, incoming: SubDevice) -> SubDevice
     A field is only inherited when the incoming frame left it unset, so a frame
     that genuinely reports a new value always wins.
     """
-    if existing is None:
+    if existing is None or existing.device_type != incoming.device_type:
+        # A slot can be reused by another kind of device
         return incoming
     retained = {
         name: value
@@ -225,6 +225,10 @@ class K2Gateway:
         self._activated: bool = False
         # Framing this hub uses, learned from how it answers the activation ping
         self._plaintext: bool = False
+        # The buffers and futures above belong to one operation at a time
+        self._activation_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
+        self._name_lock = asyncio.Lock()
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -244,7 +248,12 @@ class K2Gateway:
             "Gateway %s (%s) attached to the shared UDP socket on port %d",
             self._device_name, self._ip, UDP_PORT,
         )
-        await self.activate()
+        try:
+            await self.activate()
+        except BaseException:
+            # Also on cancellation, or port 1025 stays open
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
         if self._transport is not None:
@@ -278,6 +287,10 @@ class K2Gateway:
         acked; False if it never did, in which case the caller may still try to
         send — an un-acked ping is not proof the hub missed it.
         """
+        async with self._activation_lock:
+            return await self._activate()
+
+    async def _activate(self) -> bool:
         loop = asyncio.get_running_loop()
         # Distinguishes "the session just came up" from a routine keepalive, so
         # the first arming is visible at INFO without the per-minute re-pings
@@ -362,6 +375,10 @@ class K2Gateway:
         two-hub install the other hub's traffic silences the retry.  This tracks
         one command at a time.
         """
+        async with self._sync_lock:
+            return await self._sync_devices()
+
+    async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
 
         crc = "00020000"
@@ -408,35 +425,35 @@ class K2Gateway:
                     self._ip,
                 )
 
-        result = dict(self._sync_buffer)
-        self._devices.update(result)
-        _LOGGER.debug("Sync complete (source=POLL): %d devices", len(result))
+        # The buffer only tells which devices the hub reported.  Their state is
+        # read from the cache, which may have received newer pushes meanwhile.
+        device_ids = list(self._sync_buffer)
+        _LOGGER.debug("Sync complete (source=POLL): %d devices", len(device_ids))
 
         # The universal 14-char sync records only carry signal + battery for
         # CO2/TH devices — not actual measurements.  Query each one individually
         # via CMD_CODE 16 → 66 to populate co2_ppm, temperature_c, humidity_pct.
         co2_th_ids = [
-            sid for sid, dev in result.items()
-            if any(c.key in {"co2", "temperature", "humidity"} for c in dev.profile.capabilities)
+            sid for sid in device_ids
+            if any(
+                c.key in {"co2", "temperature", "humidity"}
+                for c in self._devices[sid].profile.capabilities
+            )
         ]
         if co2_th_ids:
             _LOGGER.debug("Querying CMD_CODE 16 for %d CO2/TH device(s): %s", len(co2_th_ids), co2_th_ids)
-            infos = await asyncio.gather(
+            # The responses are cached as they arrive
+            await asyncio.gather(
                 *(self.get_sub_device_info(sid) for sid in co2_th_ids),
                 return_exceptions=True,
             )
-            for sid, info in zip(co2_th_ids, infos, strict=True):
-                if isinstance(info, SubDevice):
-                    result[sid] = info
-                    self._devices[sid] = info
 
         names = await self.sync_device_names()
         for sid, name in names.items():
-            if sid in result:
-                result[sid] = dataclasses.replace(result[sid], nickname=name)
-                self._devices[sid] = result[sid]
+            if sid in device_ids:
+                self._devices[sid] = dataclasses.replace(self._devices[sid], nickname=name)
 
-        return result
+        return {sid: self._devices[sid] for sid in device_ids}
 
     async def sync_device_names(self) -> dict[int, str]:
         """Send CMD_CODE 24 and collect the CMD_CODE 17 name responses.
@@ -469,6 +486,10 @@ class K2Gateway:
         Returns a sub_id → nickname mapping; empty dict if the hub has no
         custom names set or never answered.
         """
+        async with self._name_lock:
+            return await self._sync_device_names()
+
+    async def _sync_device_names(self) -> dict[int, str]:
         self._name_buffer = {}
         # One budget for the whole operation, not one per attempt.  A retry that
         # reset the cap would let a hub that streams forever hold a Home
@@ -657,7 +678,8 @@ class K2Gateway:
             _LOGGER.warning("Hub did not ACK the pairing request (CMD_CODE 2)")
             return False
         finally:
-            self._pending_acks.pop(2, None)
+            if self._pending_acks.get(2) is future:
+                del self._pending_acks[2]
         if not accepted:
             _LOGGER.warning("Hub refused the pairing request (CMD_CODE 2 ACK was not OK)")
         return accepted
@@ -684,6 +706,13 @@ class K2Gateway:
         distinguishable from the caller itself being cancelled — which is the
         one case that has to close the join window.
         """
+        future = self._expect_new_device()
+        try:
+            return await self._await_new_device(future, timeout)
+        finally:
+            self._forget_new_device(future)
+
+    def _expect_new_device(self) -> asyncio.Future[PairingResult | None]:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[PairingResult | None] = loop.create_future()
         previous = self._pending_new_device
@@ -691,14 +720,20 @@ class K2Gateway:
             _LOGGER.debug("A pairing wait was already in flight; superseding it")
             previous.set_result(None)
         self._pending_new_device = future
+        return future
+
+    async def _await_new_device(
+        self, future: asyncio.Future[PairingResult | None], timeout: float
+    ) -> PairingResult | None:
         try:
             return await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError:
             _LOGGER.debug("No sub-device joined within %.0f s", timeout)
             return None
-        finally:
-            if self._pending_new_device is future:
-                self._pending_new_device = None
+
+    def _forget_new_device(self, future: asyncio.Future[PairingResult | None]) -> None:
+        if self._pending_new_device is future:
+            self._pending_new_device = None
 
     async def pair_new_device(
         self, timeout: float = PAIRING_TIMEOUT_SECONDS
@@ -713,13 +748,17 @@ class K2Gateway:
         time.  If the caller is cancelled the window is closed explicitly; a
         plain timeout leaves it to expire on its own, matching the app.
         """
-        if not await self.start_pairing():
-            return None
+        # Wait before opening the window: a device can join before the ACK
+        future = self._expect_new_device()
         try:
-            return await self.wait_for_new_device(timeout)
+            if not await self.start_pairing():
+                return None
+            return await self._await_new_device(future, timeout)
         except asyncio.CancelledError:
             self.cancel_pairing()
             raise
+        finally:
+            self._forget_new_device(future)
 
     # ── subscriptions ─────────────────────────────────────────────────────────
 
@@ -849,24 +888,6 @@ class K2Gateway:
         if device is None:
             return
 
-        # Thermostat devices (type 215 / GS361) repurpose the standard alarm bytes
-        # to carry valve state + temperature setpoint.  Enrich the SubDevice with
-        # the decoded thermostat fields so HA entities can read them directly.
-        if any(c.key == "valve" for c in device.profile.capabilities):
-            status = decode_thermostat_status(device.raw_status)
-            if status is not None:
-                device = dataclasses.replace(
-                    device,
-                    temperature_setpoint=status.setpoint_c,
-                    valve_open=status.valve_open,
-                    window_open=status.window_open,
-                    thermostat_mode=status.mode,
-                    # The TRV reports its measured room temperature in the same
-                    # field CO2/TH detectors use, so HA's temperature sensor
-                    # needs no device-specific wiring.
-                    temperature_c=status.current_temperature_c,
-                )
-
         # An 8-char status push carries only signal/battery/alarm, so anything
         # accumulated out-of-band (CO2/TH measurements, nickname) must survive.
         device = _carry_forward(self._devices.get(device.sub_id), device)
@@ -968,6 +989,7 @@ class K2Gateway:
         if device is None:
             return
 
+        device = _carry_forward(existing, device)
         self._devices[sub_id] = device
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",

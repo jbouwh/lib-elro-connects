@@ -27,7 +27,6 @@ from elro.utils import decode_device_status
 
 # Type codes of K2 devices that the K1 does not know
 K2_TYPES = {
-    "005": "SMOKE_ALARM",
     "00F": "SMOKE_ALARM",
     "01A": "SMOKE_ALARM",
     "025": "SMOKE_ALARM",
@@ -39,6 +38,9 @@ K2_TYPES = {
     "030": "CO_ALARM",
     "014": "CO_ALARM",  # CO and gas
     "018": "TEMPERATURE_SENSOR",  # CO2, temperature and humidity
+    # The same codes mean something else on the K1
+    "109": "PIR_CHECK",
+    "214": "SOCKET",
 }
 
 
@@ -51,9 +53,10 @@ def device_data(device: SubDevice) -> DeviceData | None:
         return None
     measures = device.temperature_c is not None or device.humidity_pct is not None
     try:
-        # A temperature sensor status holds no readings on the K2
+        # The status of the CO2 detector (018) holds no readings, unlike that of
+        # other temperature sensors
         data = decode_device_status(
-            device_type if device_type != "TEMPERATURE_SENSOR" else "",
+            device_type if device.device_type != "018" else "",
             device.raw_status,
         )
     except ValueError:

@@ -81,6 +81,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
         # Distinguishes a close we asked for from one the OS forced on us, so
         # a routine unload does not log a warning about losing the connection.
         self._closing = False
+        # Set while a closed transport still holds the port
+        self._closed: asyncio.Future[None] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -103,6 +105,7 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._refs > 0 or self._transport is None:
             return
         self._closing = True
+        self._closed = asyncio.get_running_loop().create_future()
         self._transport.close()
         self._transport = None
         _LOGGER.debug("Shared UDP socket on port %d closed", UDP_PORT)
@@ -110,25 +113,28 @@ class _SharedSocket(asyncio.DatagramProtocol):
     async def _bind(self) -> None:
         """Bind 0.0.0.0:1025.
 
-        SO_REUSEADDR is kept from the per-gateway implementation so that a
-        reload (unload then immediate setup) can rebind before the OS has fully
-        released the previous socket: ``transport.close()`` is non-blocking and
-        the port can still count as in use until the next event-loop iteration
-        processes it.  Note that it no longer papers over *this* library
-        double-binding — there is only ever one socket now — so an EADDRINUSE
-        here means something else on the host holds port 1025, which is a real
-        error worth surfacing.
+        The bind is exclusive, without SO_REUSEADDR: another process on the port
+        would silently take over the replies of the hub.  After a reload, first
+        wait for the previous transport to release the port.
         """
+        if self._closed is not None:
+            await self._closed
+            self._closed = None
         loop = asyncio.get_running_loop()
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
-        # Replaces allow_broadcast=, which cannot be passed alongside sock= in
-        # Python 3.14+.  Needed for the discovery broadcast.
-        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
-        sock.setblocking(False)
-        sock.bind(("0.0.0.0", UDP_PORT))
-        self._closing = False
-        await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        try:
+            if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+                sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
+            # Replaces allow_broadcast=, which cannot be passed alongside sock= in
+            # Python 3.14+.  Needed for the discovery broadcast.
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind(("0.0.0.0", UDP_PORT))
+            self._closing = False
+            await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        except BaseException:
+            sock.close()
+            raise
         _LOGGER.debug("Shared UDP socket bound to port %d", UDP_PORT)
 
     # ── registration ──────────────────────────────────────────────────────────
@@ -189,6 +195,9 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._closing:
+            if self._closed is not None and not self._closed.done():
+                # The socket is closed right after this callback returns
+                self._closed.set_result(None)
             return
         _LOGGER.warning("UDP connection lost: %s", exc)
         self._transport = None

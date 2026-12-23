@@ -54,20 +54,12 @@ def decrypt_message(packet: bytes) -> tuple[str, dict[str, Any] | None]:
     key = packet[0] ^ XOR_CONST
     plain = bytes(b ^ key for b in packet[1:])
     text = plain.decode("utf-8", errors="replace").rstrip("\x00")
-    text = _trim_to_first_json_object(text)
     try:
-        return text, json.loads(text)
+        # Ignores trailing noise, and braces inside strings do not end the object
+        obj, end = json.JSONDecoder().raw_decode(text)
     except json.JSONDecodeError:
         return text, None
-
-
-def _trim_to_first_json_object(text: str) -> str:
-    """Reproduce the app's rough trim-to-first-JSON-object behavior."""
-    if "}}" in text:
-        return text[: text.index("}}") + 2]
-    if "}" in text:
-        return text[: text.index("}") + 1]
-    return text
+    return text[:end], obj if isinstance(obj, dict) else None
 
 
 def _compact(obj: dict[str, Any]) -> str:

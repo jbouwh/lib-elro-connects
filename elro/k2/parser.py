@@ -34,6 +34,7 @@ remain fully type-agnostic.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Any, NamedTuple
 
@@ -94,6 +95,31 @@ def decode_device_status(device_status: str) -> tuple[int, int, AlarmState]:
     return signal, battery, alarm
 
 
+def _with_thermostat_status(device: SubDevice) -> SubDevice:
+    """Add the thermostat fields of a type 215 / GS361 status.
+
+    These devices repurpose the alarm bytes to carry the valve state and the
+    temperature setpoint.  Other devices are returned unchanged.
+    """
+    if not any(c.key == "valve" for c in device.profile.capabilities):
+        return device
+    # "FFFF" is an offline device or an empty slot, not a reading
+    if device.raw_status[4:8].upper() == "FFFF":
+        return device
+    status = decode_thermostat_status(device.raw_status)
+    if status is None:
+        return device
+    return dataclasses.replace(
+        device,
+        temperature_setpoint=status.setpoint_c,
+        valve_open=status.valve_open,
+        window_open=status.window_open,
+        thermostat_mode=status.mode,
+        # The measured room temperature shares the field of the CO2/TH detector
+        temperature_c=status.current_temperature_c,
+    )
+
+
 def parse_status_record(record: str) -> SubDevice | None:
     """Parse one 14-char status record from a CMD_CODE 55/56 response.
 
@@ -132,7 +158,7 @@ def parse_status_record(record: str) -> SubDevice | None:
     signal, battery, alarm = decode_device_status(device_status)
     profile = get_profile(device_type)
 
-    return SubDevice(
+    return _with_thermostat_status(SubDevice(
         sub_id=sub_id,
         raw_type=raw_type,
         device_type=device_type,
@@ -141,7 +167,7 @@ def parse_status_record(record: str) -> SubDevice | None:
         battery_pct=battery,
         alarm_state=alarm,
         raw_status=device_status,
-    )
+    ))
 
 
 def parse_sync_response(obj: dict[str, Any]) -> dict[int, SubDevice]:
@@ -226,7 +252,7 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
 
     if len(data_str2) == 8:
         signal, battery, alarm = decode_device_status(data_str2)
-        return SubDevice(
+        return _with_thermostat_status(SubDevice(
             sub_id=sub_id,
             raw_type=raw_type,
             device_type=device_type,
@@ -235,7 +261,7 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
             battery_pct=battery,
             alarm_state=alarm,
             raw_status=data_str2,
-        )
+        ))
 
     _LOGGER.debug(
         "CMD_CODE 19 sub_id=%d: unrecognised data_str2 length %d, value=%r",
@@ -444,7 +470,7 @@ def parse_sub_device_info_response(
     # stays comparable with what the vendor would have recorded.
     raw_status = data_str2[0:6] + "FF" if is_measurement_payload else data_str2
 
-    return SubDevice(
+    return _with_thermostat_status(SubDevice(
         sub_id=sub_id,
         raw_type=raw_type,
         device_type=device_type,
@@ -456,7 +482,7 @@ def parse_sub_device_info_response(
         co2_ppm=co2_ppm,
         temperature_c=temperature_c,
         humidity_pct=humidity_pct,
-    )
+    ))
 
 
 class ThermostatStatus(NamedTuple):

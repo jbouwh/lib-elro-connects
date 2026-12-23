@@ -1,0 +1,182 @@
+"""Regression tests for concurrency, caching and decoding."""
+
+import asyncio
+import dataclasses
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from elro.k1.hub import K1Hub
+from elro.k2 import gateway as gateway_mod
+from elro.k2 import transport as transport_mod
+from elro.k2.gateway import K2Gateway
+from elro.k2.hub import device_data
+from elro.k2.models import AlarmState
+from elro.k2.parser import parse_status_record
+from elro.k2.protocol import decrypt_message, encrypt_message
+from elro.utils import decode_name
+
+# sub 1, smoke alarm, clear
+SMOKE = "0100134057AA55"
+
+
+class FakeTransport:
+    def __init__(self):
+        self.sent = []
+
+    def sendto(self, payload, _addr):
+        self.sent.append(decrypt_message(payload)[1])
+
+    def close(self):
+        pass
+
+
+def make_gateway():
+    gateway = K2Gateway("192.0.2.1", "ST_1234567890")
+    gateway._transport = FakeTransport()
+    return gateway
+
+
+def frame(code, data_str1, data_str2=""):
+    return {"msg": {"CMD_CODE": code, "data_str1": data_str1, "data_str2": data_str2}}
+
+
+@pytest.fixture
+def fast(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SYNC_RETRY_AFTER", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.05)
+
+
+async def test_sync_keeps_an_alarm_pushed_during_name_collection(fast):
+    gateway = make_gateway()
+
+    async def names():
+        gateway._on_push_update(frame(19, "00010013", "04575500"))
+        return {1: "Kitchen"}
+
+    gateway.sync_device_names = names
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    device = (await task)[1]
+    assert device.alarm_state is AlarmState.ALARM
+    assert device.nickname == "Kitchen"
+
+
+async def test_overlapping_syncs_both_get_the_devices(fast):
+    gateway = make_gateway()
+    gateway.sync_device_names = AsyncMock(return_value={})
+
+    def reply(payload, _addr):
+        asyncio.get_running_loop().call_later(
+            0.02, gateway._on_sync_response, frame(55, SMOKE)
+        )
+
+    gateway._transport.sendto = reply
+    first, second = await asyncio.gather(gateway.sync_devices(), gateway.sync_devices())
+    assert list(first) == list(second) == [1]
+
+
+def test_reused_slot_does_not_inherit_from_another_device_type():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    gateway._devices[1] = dataclasses.replace(gateway._devices[1], nickname="Kitchen")
+    gateway._on_sync_response(frame(55, "0100044057AA55"))
+    assert gateway.devices[1].nickname is None
+
+
+def test_sub_device_info_keeps_the_name():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    gateway._devices[1] = dataclasses.replace(gateway._devices[1], nickname="Kitchen")
+    gateway._on_sub_device_info(frame(66, "00010013", "045755"))
+    assert gateway.devices[1].nickname == "Kitchen"
+
+
+async def test_device_joining_before_the_ack_is_reported():
+    gateway = make_gateway()
+    task = asyncio.ensure_future(gateway.pair_new_device(timeout=1))
+    await asyncio.sleep(0)
+    gateway._on_add_sub_device(frame(62, "0004001301"))
+    gateway._on_ack(frame(11, "000200000", "OK"))
+    assert (await task).device.sub_id == 4
+
+
+async def test_cancel_before_the_ack_closes_the_window():
+    gateway = make_gateway()
+    task = asyncio.ensure_future(gateway.pair_new_device())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [f["msg"]["CMD_CODE"] for f in gateway._transport.sent] == [2, 7]
+
+
+def test_thermostat_is_decoded_from_a_sync_record():
+    device = parse_status_record("01" + "0215" + "4" + "0" + "57" + "54" + "52")
+    assert device.temperature_setpoint == 20.0
+    assert device.valve_open is True
+    assert device.temperature_c == 20.0
+
+
+@pytest.mark.parametrize(
+    ("code", "device_type"),
+    [("0005", "FIRE_ALARM"), ("0109", "PIR_CHECK"), ("0214", "SOCKET")],
+)
+def test_k2_type_codes(code, device_type):
+    record = "01" + code + "4057AA55"
+    assert device_data(parse_status_record(record))["device_type"] == device_type
+
+
+def test_temperature_checker_reports_readings():
+    data = device_data(parse_status_record("01" + "0102" + "4057" + "1532"))
+    assert (data["temperature"], data["humidity"]) == (21, 50)
+
+
+def test_braces_inside_strings_do_not_truncate_a_frame():
+    message = {"action": "NODE_SEND", "msg": {"data_str1": "Office}}WiFi"}}
+    assert decrypt_message(encrypt_message(json.dumps(message) + "noise"))[1] == message
+
+
+@pytest.mark.parametrize(
+    ("padded", "name"), [("@@@Kitchen@Home$", "Kitchen@Home"), ("@@@Hall$", "Hall")]
+)
+def test_only_the_padding_is_stripped_from_names(padded, name):
+    assert decode_name(padded.encode("gbk").hex()) == name
+
+
+async def test_k1_names_of_unreported_devices_are_ignored():
+    hub = K1Hub("192.0.2.1", "ST_1234567890ab")
+    hub.api.async_process_command = AsyncMock(
+        side_effect=[{1: {"device_type": "CO_ALARM"}}, {1: {"name": "a"}, 2: {"name": "b"}}]
+    )
+    assert await hub.get_devices() == {1: {"device_type": "CO_ALARM", "name": "a"}}
+
+
+async def test_port_is_exclusive_and_can_be_reopened(monkeypatch):
+    monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
+    first = transport_mod._SharedSocket()
+    await first.acquire()
+    port = first._transport.get_extra_info("sockname")[1]
+    monkeypatch.setattr(transport_mod, "UDP_PORT", port)
+    with pytest.raises(OSError):
+        await transport_mod._SharedSocket().acquire()
+    first.release()
+    await first.acquire()
+    first.release()
+
+
+async def test_cancelled_connect_releases_the_socket(monkeypatch):
+    handle = FakeTransport()
+    closed = []
+    handle.close = lambda: closed.append(True)
+    monkeypatch.setattr(gateway_mod, "open_transport", AsyncMock(return_value=handle))
+    gateway = K2Gateway("192.0.2.1", "ST_1234567890")
+    task = asyncio.ensure_future(gateway.connect())
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed == [True]

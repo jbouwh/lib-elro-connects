@@ -4,6 +4,8 @@ import sys
 
 from elro.k1 import command
 
-from elro.k1.command import *  # noqa: F401,F403 (for type checkers)
+# For type checkers
+# pylint: disable-next=wildcard-import,unused-wildcard-import
+from elro.k1.command import *  # noqa: F401,F403
 
 sys.modules[__name__] = command
