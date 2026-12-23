@@ -85,6 +85,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
         self._closing = False
         # Set while a closed transport still holds the port
         self._closed: asyncio.Future[None] | None = None
+        # The loop of the socket, weak as the sockets are kept per loop
+        self._loop: weakref.ref[asyncio.AbstractEventLoop] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -112,7 +114,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._refs > 0 or self._transport is None:
             return
         self._closing = True
-        self._closed = asyncio.get_running_loop().create_future()
+        # The loop need not be running here, the transport keeps it alive
+        self._closed = self._loop().create_future()
         self._transport.close()
         self._transport = None
         _LOGGER.debug("Shared UDP socket on port %d closed", UDP_PORT)
@@ -128,6 +131,7 @@ class _SharedSocket(asyncio.DatagramProtocol):
             # Shielded: a cancelled reconnect must not cancel the shared future
             await asyncio.shield(self._closed)
         loop = asyncio.get_running_loop()
+        self._loop = weakref.ref(loop)
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
         try:
             if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
