@@ -1,4 +1,4 @@
-"""The K2 hub behind the shared interface. Requires Python 3.12."""
+"""The K2 hub behind the shared interface."""
 
 from __future__ import annotations
 
