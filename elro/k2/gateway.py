@@ -243,7 +243,8 @@ class K2Gateway:
         if self._transport is not None:
             _LOGGER.debug("Gateway %s is already connected", self._device_name)
             return
-        self._transport = await open_transport(self._device_name, self._on_message)
+        transport = await open_transport(self._device_name, self._on_message)
+        self._transport = transport
         _LOGGER.debug(
             "Gateway %s (%s) attached to the shared UDP socket on port %d",
             self._device_name, self._ip, UDP_PORT,
@@ -251,8 +252,12 @@ class K2Gateway:
         try:
             await self.activate()
         except BaseException:
-            # Also on cancellation, or port 1025 stays open
-            await self.disconnect()
+            # Also on cancellation, or port 1025 stays open. Release only the
+            # handle of this call, a reconnect can have a new one by now.
+            if self._transport is transport:
+                await self.disconnect()
+            else:
+                transport.close()
             raise
 
     async def disconnect(self) -> None:
