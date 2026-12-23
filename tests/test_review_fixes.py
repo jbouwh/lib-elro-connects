@@ -700,3 +700,67 @@ async def test_next_query_waits_for_the_reply_to_the_last_one(monkeypatch):
 
     gateway._on_sub_device_info(frame(66, "00010013", "045755"))
     assert (await query).alarm_state is AlarmState.ALARM
+
+
+def numbered(msg_id, data_str1, data_str2):
+    reply = frame(66, data_str1, data_str2)
+    reply["msg"]["msg_ID"] = msg_id
+    return reply
+
+
+async def test_next_sync_waits_for_the_records_of_a_cancelled_one(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    first = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    second = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0.01)
+    assert len(gateway._transport.sent) == 1
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+    await asyncio.sleep(0.06)
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert (await second)[1].alarm_state is AlarmState.CLEAR
+
+
+async def test_retransmitted_reply_does_not_answer_the_next_query():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    first = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(numbered(7, "00010013", "0457AA"))
+    await first
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    second = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(numbered(7, "00010013", "0457AA"))
+    await asyncio.sleep(0.01)
+    assert not second.done()
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+    gateway._on_sub_device_info(numbered(8, "00010013", "045755"))
+    assert (await second).alarm_state is AlarmState.ALARM
+
+
+async def test_reply_about_another_type_leaves_the_query_open(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_sub_device_info(frame(66, "00010004", "0457AA"))
+
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0.02)
+    # Still waiting for the reply to the first query
+    assert len(gateway._transport.sent) == 1
+    query.cancel()
