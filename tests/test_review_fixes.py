@@ -626,3 +626,38 @@ async def test_lost_reply_does_not_age_the_next_one(monkeypatch):
     )
 
     assert (await query).co2_ppm == 400
+
+
+async def test_dropped_reply_of_another_type_uses_up_its_query(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_add_sub_device(frame(62, "0001000401"))
+    # The late reply about the smoke alarm that is gone
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010004", "045755"))
+
+    assert (await query).alarm_state is AlarmState.ALARM
+
+
+async def test_reply_from_before_a_rejoin_does_not_complete_the_query(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_add_sub_device(frame(62, "0001001301"))
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+    await asyncio.sleep(0.01)
+    assert not query.done()
+
+    gateway._on_sub_device_info(frame(66, "00010013", "045755"))
+    assert (await query).alarm_state is AlarmState.ALARM
