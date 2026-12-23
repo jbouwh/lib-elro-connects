@@ -708,3 +708,24 @@ async def test_lost_reply_about_the_replaced_device_is_skipped(monkeypatch):
     gateway._on_sub_device_info(frame(66, "00010004", "045755"))
 
     assert (await query).alarm_state is AlarmState.ALARM
+
+
+async def test_records_of_a_cancelled_sync_stay_old_for_a_while(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+    # Later records are broadcasts again, which are news
+    await asyncio.sleep(0.1)
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert gateway.devices[1].alarm_state is AlarmState.CLEAR
