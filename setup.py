@@ -2,7 +2,6 @@
 
 import os
 import re
-import sys
 
 from setuptools import setup, find_packages
 
@@ -16,9 +15,6 @@ def get_version(package):
         init_py = file.read().decode("utf-8")
     return re.search("__version__ = ['\"]([^'\"]+)['\"]", init_py).group(1)
 
-
-if sys.version_info < (3, 8):
-    sys.exit("Sorry, Python versions < 3.8 are not supported")
 
 with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
@@ -52,11 +48,11 @@ setup(
     classifiers=[
         "Development Status :: 4 - Beta",
         "Topic :: Home Automation",
-        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.12",
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.9",
+    python_requires=">=3.12",
     install_requires=install_requires,
     scripts=[],
 )

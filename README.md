@@ -9,7 +9,7 @@ The code idea is based on the the code of Bas van den Berg https://github.com/di
 
 Aim of this library is to provide a API for the Elro Connects P1 connector. Example code is included.
 
-The code requires Python 3.9 or higher.
+The code requires Python 3.12 or higher.
 
 A PyPi package wil become available. To be installed with:
 `pip install lib-elro-connects`
@@ -84,7 +84,7 @@ whether its cloud works the same way as for the K1 is unknown.
 ## K2 support (experimental)
 
 The `elro.k2` package supports the K2 hub (SF50GA) and related hubs over UDP
-port 1025. It requires Python 3.12 or higher and is based on
+port 1025. It is based on
 [elro-connects-k2-protocol](https://github.com/ldebruijn/elro-connects-k2-protocol)
 (Apache-2.0, see `elro/k2/NOTICE`). Hubs that exchange plain JSON, such as the
 Siterwell GS198A-C, are untested.

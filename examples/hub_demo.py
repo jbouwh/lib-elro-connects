@@ -7,7 +7,7 @@ A hub is identified by its connector ID (ST_xxxxxxxxxx). A K1 also has an API
 key, which the hub hands out over the local network. Use --api-key if the K1
 reports a wrong or no key. The K2 uses no API key.
 
-K2 support is experimental and requires Python 3.12.
+K2 support is experimental.
 Add --test DEVICE_ID to sound the alarm of one device for a few seconds.
 """
 
@@ -29,7 +29,6 @@ def create_hub(args: argparse.Namespace) -> ElroHub:
 
         return K1Hub(args.host, args.hub_id, api_key=args.api_key)
 
-    # Imported here because it needs Python 3.12
     from elro.k2.hub import K2Hub
 
     return K2Hub(args.host, args.hub_id)
