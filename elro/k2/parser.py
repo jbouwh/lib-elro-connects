@@ -34,17 +34,13 @@ remain fully type-agnostic.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Any, NamedTuple
 
 from elro.k2.device_profiles import get_profile
+from elro.k2.models import AlarmState, GatewayInfo, SubDevice, ThermostatMode
 from elro.utils import decode_name
-from elro.k2.models import (
-    AlarmState,
-    GatewayInfo,
-    SubDevice,
-    ThermostatMode,
-)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +90,34 @@ def decode_device_status(device_status: str) -> tuple[int, int, AlarmState]:
     return signal, battery, alarm
 
 
+def _with_thermostat_status(device: SubDevice) -> SubDevice:
+    """Add the thermostat fields of a type 215 / GS361 status.
+
+    These devices repurpose the alarm bytes to carry the valve state and the
+    temperature setpoint.  Other devices are returned unchanged.
+    """
+    if not any(c.key == "valve" for c in device.profile.capabilities):
+        return device
+    # "FFFF" is an offline device or an empty slot, not a reading
+    if device.raw_status[4:8].upper() == "FFFF":
+        return device
+    status = decode_thermostat_status(device.raw_status)
+    if status is None:
+        return device
+    return dataclasses.replace(
+        device,
+        temperature_setpoint=status.setpoint_c,
+        valve_open=status.valve_open,
+        window_open=status.window_open,
+        thermostat_mode=status.mode,
+        # The measured room temperature shares the field of the CO2/TH detector,
+        # a short status does not report it
+        temperature_c=device.temperature_c
+        if status.current_temperature_c is None
+        else status.current_temperature_c,
+    )
+
+
 def parse_status_record(record: str) -> SubDevice | None:
     """Parse one 14-char status record from a CMD_CODE 55/56 response.
 
@@ -124,7 +148,9 @@ def parse_status_record(record: str) -> SubDevice | None:
     if raw_type.upper() == "FFFF":
         return None
     trailing = record[10:14]
-    if trailing.upper() == "0000" and raw_type.upper() not in _NO_DELETE_TYPES:
+    # The trailing word of a temperature sensor holds its readings, both can be 0
+    reading = normalize_type(raw_type) == "102" and record[8:10] != "00"
+    if trailing == "0000" and not reading and raw_type.upper() not in _NO_DELETE_TYPES:
         return None
 
     device_type = normalize_type(raw_type)
@@ -132,15 +158,17 @@ def parse_status_record(record: str) -> SubDevice | None:
     signal, battery, alarm = decode_device_status(device_status)
     profile = get_profile(device_type)
 
-    return SubDevice(
-        sub_id=sub_id,
-        raw_type=raw_type,
-        device_type=device_type,
-        profile=profile,
-        signal_bars=signal,
-        battery_pct=battery,
-        alarm_state=alarm,
-        raw_status=device_status,
+    return _with_thermostat_status(
+        SubDevice(
+            sub_id=sub_id,
+            raw_type=raw_type,
+            device_type=device_type,
+            profile=profile,
+            signal_bars=signal,
+            battery_pct=battery,
+            alarm_state=alarm,
+            raw_status=device_status,
+        )
     )
 
 
@@ -159,10 +187,12 @@ def parse_sync_response(obj: dict[str, Any]) -> dict[int, SubDevice]:
         if not isinstance(value, str) or not value:
             continue
         if len(value) % 14 != 0:
-            _LOGGER.debug("Skipping field %s: length %d not a multiple of 14", field, len(value))
+            _LOGGER.debug(
+                "Skipping field %s: length %d not a multiple of 14", field, len(value)
+            )
             continue
         for offset in range(0, len(value), 14):
-            record = value[offset: offset + 14]
+            record = value[offset : offset + 14]
             device = parse_status_record(record)
             if device is not None:
                 devices[device.sub_id] = device
@@ -226,20 +256,24 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
 
     if len(data_str2) == 8:
         signal, battery, alarm = decode_device_status(data_str2)
-        return SubDevice(
-            sub_id=sub_id,
-            raw_type=raw_type,
-            device_type=device_type,
-            profile=profile,
-            signal_bars=signal,
-            battery_pct=battery,
-            alarm_state=alarm,
-            raw_status=data_str2,
+        return _with_thermostat_status(
+            SubDevice(
+                sub_id=sub_id,
+                raw_type=raw_type,
+                device_type=device_type,
+                profile=profile,
+                signal_bars=signal,
+                battery_pct=battery,
+                alarm_state=alarm,
+                raw_status=data_str2,
+            )
         )
 
     _LOGGER.debug(
         "CMD_CODE 19 sub_id=%d: unrecognised data_str2 length %d, value=%r",
-        sub_id, len(data_str2), data_str2,
+        sub_id,
+        len(data_str2),
+        data_str2,
     )
     return None
 
@@ -306,11 +340,11 @@ def decode_co2_th_measurement(data_str2: str) -> tuple[str, float | int] | None:
     than a full status snapshot.  Each push carries a 2-char type tag followed
     by a 4-char hex value:
 
-        "00" + TTTT  →  temperature in °C:  (int(TTTT, 16) − 300) / 10.0
+        "00" + TTTT  →  temperature in °C:  (int(TTTT, 16) - 300) / 10.0
         "04" + HHHH  →  humidity in %:       int(HHHH, 16) / 10.0
         "08" + CCCC  →  CO₂ in ppm:          max(int(CCCC, 16), 400)
 
-    The temperature encoding uses 300 as the zero-point offset so that −10°C
+    The temperature encoding uses 300 as the zero-point offset so that -10°C
     maps to 200 (0x00C8) and 50°C maps to 800 (0x0320).  The CO₂ floor of 400
     ppm matches the app's ``Math.max(value, AUTHENTICATION_INVALID)`` where
     ``AUTHENTICATION_INVALID = 400`` (Huawei AGConnect SDK constant that
@@ -402,7 +436,13 @@ def parse_sub_device_info_response(
     if sub_id == 0:
         return None
 
-    raw_type = existing.raw_type if existing else data_str1[4:8] if len(data_str1) >= 8 else "0018"
+    raw_type = (
+        existing.raw_type
+        if existing
+        else data_str1[4:8]
+        if len(data_str1) >= 8
+        else "0018"
+    )
     device_type = existing.device_type if existing else normalize_type(raw_type)
     profile = existing.profile if existing else get_profile(device_type)
 
@@ -428,7 +468,7 @@ def parse_sub_device_info_response(
     # Walk the three tagged measurement pairs at fixed positions.
     if is_measurement_payload:
         for offset in (6, 12, 18):
-            result = decode_co2_th_measurement(data_str2[offset: offset + 6])
+            result = decode_co2_th_measurement(data_str2[offset : offset + 6])
             if result is None:
                 continue
             field, value = result
@@ -444,24 +484,29 @@ def parse_sub_device_info_response(
     # stays comparable with what the vendor would have recorded.
     raw_status = data_str2[0:6] + "FF" if is_measurement_payload else data_str2
 
-    return SubDevice(
-        sub_id=sub_id,
-        raw_type=raw_type,
-        device_type=device_type,
-        profile=profile,
-        signal_bars=signal,
-        battery_pct=battery,
-        alarm_state=alarm,
-        raw_status=raw_status,
-        co2_ppm=co2_ppm,
-        temperature_c=temperature_c,
-        humidity_pct=humidity_pct,
+    return _with_thermostat_status(
+        SubDevice(
+            sub_id=sub_id,
+            raw_type=raw_type,
+            device_type=device_type,
+            profile=profile,
+            signal_bars=signal,
+            battery_pct=battery,
+            alarm_state=alarm,
+            raw_status=raw_status,
+            co2_ppm=co2_ppm,
+            temperature_c=temperature_c,
+            humidity_pct=humidity_pct,
+        )
     )
 
 
 class ThermostatStatus(NamedTuple):
-    """Decoded GS361 thermostat status.  ``mode``/``current_temperature_c`` are
-    ``None`` when the status string is too short to include the second byte."""
+    """Decoded GS361 thermostat status.
+
+    ``mode`` and ``current_temperature_c`` are ``None`` when the status string
+    is too short to include the second byte.
+    """
 
     setpoint_c: float
     valve_open: bool
@@ -481,11 +526,11 @@ def decode_thermostat_status(raw_status: str) -> ThermostatStatus | None:
             bit 7 (0x80):  window-open detection active  (TRV sensed open window)
             bit 6 (0x40):  valve currently open          (radiator actively heating)
             bit 5 (0x20):  setpoint has a 0.5 °C increment
-            bits 0–4 (0x1F): setpoint floor in integer °C  (range 0–31 °C)
+            bits 0-4 (0x1F): setpoint floor in integer °C  (range 0-31 °C)
 
         raw_status[6:8]  (the sub-state byte in standard devices):
-            bits 0–1 (0x03): operating mode, see ``ThermostatMode``
-            bits 2–7 (0xFC): measured room temperature in whole °C (0–63)
+            bits 0-1 (0x03): operating mode, see ``ThermostatMode``
+            bits 2-7 (0xFC): measured room temperature in whole °C (0-63)
 
     The bytes at [0:4] are NOT decoded here; the app reads valve/window/lock
     control state from those positions when it writes settings but they are not
@@ -522,7 +567,9 @@ def decode_thermostat_status(raw_status: str) -> ThermostatStatus | None:
             mode = ThermostatMode(b3 & 0x03)
             current_temperature = float((b3 >> 2) & 0x3F)
 
-    return ThermostatStatus(setpoint, valve_open, window_open, mode, current_temperature)
+    return ThermostatStatus(
+        setpoint, valve_open, window_open, mode, current_temperature
+    )
 
 
 def decode_device_name(data_str2: str) -> tuple[int, str] | None:

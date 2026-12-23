@@ -67,6 +67,7 @@ def _connected_gateway() -> tuple[K2Gateway, _FakeTransport]:
 
 # -- parsing -------------------------------------------------------------------
 
+
 def test_parse_join_frame() -> None:
     device = parse_add_sub_device(_join_frame(JOIN_DATA_STR1))
     assert device is not None
@@ -95,7 +96,7 @@ def test_parse_join_frame_rejects_bad_payloads(data_str1: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "data_str1,expected",
+    ("data_str1", "expected"),
     [
         ("000200000", 2),  # the hub's 9-char form the app parses as hex
         ("0002", 2),
@@ -109,6 +110,7 @@ def test_decode_acked_code(data_str1: str, expected: int | None) -> None:
 
 
 # -- join handling -------------------------------------------------------------
+
 
 def test_join_adds_device_and_notifies() -> None:
     gw, _transport = _connected_gateway()
@@ -136,6 +138,7 @@ def test_join_preserves_state_of_a_reused_slot() -> None:
 
 
 # -- command round trips -------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_start_pairing_sends_cmd_2_and_waits_for_ack() -> None:

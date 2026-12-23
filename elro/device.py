@@ -6,9 +6,7 @@ from enum import Enum
 
 
 class DeviceType(Enum):
-    """
-    The DeviceType defines which kind of Elro device this is
-    """
+    """The DeviceType defines which kind of Elro device this is."""
 
     CO_ALARM = "0000", "1000", "2000", "0008", "1008", "2008", "000E", "100E", "200E"
     GAS_ALARM = "0002", "1002", "2002", "1006", "000A", "100A", "200A"
@@ -36,6 +34,7 @@ class DeviceType(Enum):
     PIR_CHECK = "0100", "1100", "2100"
 
     def __new__(cls, *values):
+        """Register every code of a type as an alias of the member."""
         obj = object.__new__(cls)
         # first value is canonical value
         obj._value_ = values[0]
@@ -45,6 +44,7 @@ class DeviceType(Enum):
         return obj
 
     def __repr__(self):
+        """Show the member with all its codes."""
         return (
             f"<{self.__class__.__name__}.{self._name_}: "  # pylint: disable=maybe-no-member
             f"{', '.join([repr(v) for v in self._all_values])}>"
@@ -114,7 +114,7 @@ DEVICE_STATE = {
     "18": STATE_TEMPERATURE_ALARM,
     "19": STATE_FIRE_ALARM,
     "22": STATE_FIRE_ALARM,
-    "66": STATE_OPEN, # OPEN windows sensor
+    "66": STATE_OPEN,  # OPEN windows sensor
     "50": STATE_SILENCE,  # K2
     "A0": STATE_OPEN,  # K2 door sensor
     "1B": STATE_SILENCE,

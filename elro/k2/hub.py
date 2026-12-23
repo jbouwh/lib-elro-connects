@@ -27,7 +27,6 @@ from elro.utils import decode_device_status
 
 # Type codes of K2 devices that the K1 does not know
 K2_TYPES = {
-    "005": "SMOKE_ALARM",
     "00F": "SMOKE_ALARM",
     "01A": "SMOKE_ALARM",
     "025": "SMOKE_ALARM",
@@ -39,6 +38,9 @@ K2_TYPES = {
     "030": "CO_ALARM",
     "014": "CO_ALARM",  # CO and gas
     "018": "TEMPERATURE_SENSOR",  # CO2, temperature and humidity
+    # The same codes mean something else on the K1
+    "109": "PIR_CHECK",
+    "214": "SOCKET",
 }
 
 
@@ -51,9 +53,10 @@ def device_data(device: SubDevice) -> DeviceData | None:
         return None
     measures = device.temperature_c is not None or device.humidity_pct is not None
     try:
-        # A temperature sensor status holds no readings on the K2
+        # The status of the CO2 detector (018) holds no readings, unlike that of
+        # other temperature sensors
         data = decode_device_status(
-            device_type if device_type != "TEMPERATURE_SENSOR" else "",
+            device_type if device.device_type != "018" else "",
             device.raw_status,
         )
     except ValueError:
@@ -83,6 +86,7 @@ class K2Hub(ElroHub):
         self.gateway = K2Gateway(host, hub_id)
 
     async def connect(self) -> None:
+        """Connect to the hub."""
         try:
             await self.gateway.connect()
         except OSError as err:
@@ -92,10 +96,12 @@ class K2Hub(ElroHub):
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
 
     async def disconnect(self) -> None:
+        """Disconnect from the hub."""
         await self.gateway.disconnect()
 
     async def get_devices(self) -> dict[int, DeviceData]:
         # The activation also keeps the session alive
+        """Return the devices by device id."""
         if not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
         devices = await self.gateway.sync_devices()
@@ -106,12 +112,16 @@ class K2Hub(ElroHub):
         }
 
     async def test_alarm(self, device_id: int) -> None:
+        """Start a test of the alarm of a device."""
         self._action(device_id, "test_action")
 
     async def silence_alarm(self, device_id: int) -> None:
+        """Silence the alarm of a device."""
         self._action(device_id, "mute_action")
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
+        """Call the listener on updates, return a remove function."""
+
         def _update(device_id: int, device: SubDevice, source: UpdateSource) -> None:
             if (data := device_data(device)) is not None:
                 listener(device_id, data)

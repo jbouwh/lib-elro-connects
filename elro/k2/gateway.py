@@ -38,23 +38,19 @@ carries signal + battery, not measurement values.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 import dataclasses
+import itertools
 import logging
 import time
-from collections.abc import Callable
 from typing import Any
 
-from elro.k2.models import (
-    GatewayInfo,
-    PairingResult,
-    SubDevice,
-    UpdateSource,
-)
+from elro.k2.models import GatewayInfo, PairingResult, SubDevice, UpdateSource
 from elro.k2.parser import (
     decode_co2_th_measurement,
     decode_device_name,
-    decode_thermostat_status,
+    normalize_type,
     parse_add_sub_device,
     parse_gateway_info,
     parse_push_update,
@@ -71,11 +67,7 @@ from elro.k2.protocol import (
     encode_message,
     timezone_offset_code,
 )
-from elro.k2.transport import (
-    K2Transport,
-    open_sniffer,
-    open_transport,
-)
+from elro.k2.transport import K2Transport, open_sniffer, open_transport
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,12 +92,14 @@ def _carry_forward(existing: SubDevice | None, incoming: SubDevice) -> SubDevice
     A field is only inherited when the incoming frame left it unset, so a frame
     that genuinely reports a new value always wins.
     """
-    if existing is None:
+    if existing is None or existing.device_type != incoming.device_type:
+        # A slot can be reused by another kind of device
         return incoming
     retained = {
         name: value
         for name in _STICKY_FIELDS
-        if getattr(incoming, name) is None and (value := getattr(existing, name)) is not None
+        if getattr(incoming, name) is None
+        and (value := getattr(existing, name)) is not None
     }
     return dataclasses.replace(incoming, **retained) if retained else incoming
 
@@ -162,6 +156,9 @@ _GATEWAY_INFO_TIMEOUT: float = 3.0
 # unreachable in normal operation; it exists to bound the pathological case, not
 # to be waited on.
 _SUB_INFO_TIMEOUT: float = 2.0
+# How long a reply to a query can still be expected.  Until then the next query
+# for the same slot is held back, after that the reply is considered lost.
+_SUB_INFO_REPLY_WINDOW: float = 5.0
 # How long to listen after a command before deciding nothing is coming and
 # re-sending it.  The vendor waits 1.0 s (UdpControlProxy.onResendMessage); the
 # reference hub answered CMD_CODE 54 in 26-105 ms in every measured exchange, so
@@ -194,6 +191,7 @@ class K2Gateway:
     """Async client for the ELRO Connects K2 local UDP protocol."""
 
     def __init__(self, ip: str, device_name: str) -> None:
+        """Initialize the gateway."""
         self._ip = ip
         self._device_name = device_name
         self._transport: K2Transport | None = None
@@ -212,6 +210,28 @@ class K2Gateway:
         self._name_last_frame: float = 0.0
         # Sub-device info state: one future per sub_id, set while CMD_CODE 16 is in flight
         self._pending_sub_info: dict[int, asyncio.Future[SubDevice]] = {}
+        self._sub_info_locks: dict[int, asyncio.Lock] = {}
+        # The hub answers at its own pace, so a response can hold older
+        # information than what was received before it.  Every update is dated:
+        # a push when it arrives, a response when its request was sent.
+        self._stamps = itertools.count(1)
+        self._field_stamps: dict[int, dict[str, int]] = {}
+        # Since when a slot holds the device that is in it now
+        self._slot_since: dict[int, int] = {}
+        self._sync_stamp: int | None = None
+        # Until when records of an abandoned sync can still arrive
+        self._abandoned_until: float = 0.0
+        # The hub numbers its own frames, so a reply cannot be matched to its
+        # query.  A slot has one open query at a time instead: its stamp, when it
+        # is given up, a future that completes when it is answered and the type
+        # of the device that was asked about.
+        self._open_queries: dict[
+            int, tuple[int, float, asyncio.Future[None], str | None]
+        ] = {}
+        # Recent replies per slot with the time they are forgotten, to recognise
+        # retransmissions
+        self._recent_replies: dict[int, dict[tuple[Any, ...], float]] = {}
+        self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
         # Command ACK state: one future per awaited CMD_CODE, resolved by CMD_CODE 11
@@ -225,6 +245,10 @@ class K2Gateway:
         self._activated: bool = False
         # Framing this hub uses, learned from how it answers the activation ping
         self._plaintext: bool = False
+        # The buffers and futures above belong to one operation at a time
+        self._activation_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
+        self._name_lock = asyncio.Lock()
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -239,14 +263,27 @@ class K2Gateway:
         if self._transport is not None:
             _LOGGER.debug("Gateway %s is already connected", self._device_name)
             return
-        self._transport = await open_transport(self._device_name, self._on_message)
+        transport = await open_transport(self._device_name, self._on_message)
+        self._transport = transport
         _LOGGER.debug(
             "Gateway %s (%s) attached to the shared UDP socket on port %d",
-            self._device_name, self._ip, UDP_PORT,
+            self._device_name,
+            self._ip,
+            UDP_PORT,
         )
-        await self.activate()
+        try:
+            await self.activate()
+        except BaseException:
+            # Also on cancellation, or port 1025 stays open. Release only the
+            # handle of this call, a reconnect can have a new one by now.
+            if self._transport is transport:
+                await self.disconnect()
+            else:
+                transport.close()
+            raise
 
     async def disconnect(self) -> None:
+        """Close the connection with the gateway."""
         if self._transport is not None:
             self._transport.close()
             self._transport = None
@@ -278,6 +315,10 @@ class K2Gateway:
         acked; False if it never did, in which case the caller may still try to
         send — an un-acked ping is not proof the hub missed it.
         """
+        async with self._activation_lock:
+            return await self._activate()
+
+    async def _activate(self) -> bool:
         loop = asyncio.get_running_loop()
         # Distinguishes "the session just came up" from a routine keepalive, so
         # the first arming is visible at INFO without the per-minute re-pings
@@ -293,14 +334,21 @@ class K2Gateway:
             self._send(build_activation(self._device_name))
             _LOGGER.debug(
                 "Sent activation ping to %s (attempt %d/%d)",
-                self._ip, attempt, _ACTIVATION_ATTEMPTS,
+                self._ip,
+                attempt,
+                _ACTIVATION_ATTEMPTS,
             )
             try:
-                await asyncio.wait_for(self._activation_ack, timeout=_ACTIVATION_TIMEOUT)
+                await asyncio.wait_for(
+                    self._activation_ack, timeout=_ACTIVATION_TIMEOUT
+                )
             except TimeoutError:
                 _LOGGER.debug(
                     "No NODE_ACK from %s within %.1f s (attempt %d/%d)%s",
-                    self._ip, _ACTIVATION_TIMEOUT, attempt, _ACTIVATION_ATTEMPTS,
+                    self._ip,
+                    _ACTIVATION_TIMEOUT,
+                    attempt,
+                    _ACTIVATION_ATTEMPTS,
                     "; retrying" if attempt < _ACTIVATION_ATTEMPTS else "",
                 )
                 continue
@@ -315,13 +363,19 @@ class K2Gateway:
             if was_activated:
                 _LOGGER.debug(
                     "Gateway %s re-acknowledged activation in %.0f ms (attempt %d/%d)",
-                    self._ip, elapsed_ms, attempt, _ACTIVATION_ATTEMPTS,
+                    self._ip,
+                    elapsed_ms,
+                    attempt,
+                    _ACTIVATION_ATTEMPTS,
                 )
             else:
                 _LOGGER.info(
                     "Gateway %s activated in %.0f ms (attempt %d/%d); session is armed "
                     "and the hub will now accept commands",
-                    self._ip, elapsed_ms, attempt, _ACTIVATION_ATTEMPTS,
+                    self._ip,
+                    elapsed_ms,
+                    attempt,
+                    _ACTIVATION_ATTEMPTS,
                 )
             return True
 
@@ -333,8 +387,11 @@ class K2Gateway:
             "silently dropping the hub's own outbound internet traffic — while a "
             "blocked call home is stalling it, the hub stops answering locally "
             "until that attempt times out on its own",
-            self._ip, _ACTIVATION_ATTEMPTS, _ACTIVATION_TIMEOUT,
-            self._device_name, UDP_PORT,
+            self._ip,
+            _ACTIVATION_ATTEMPTS,
+            _ACTIVATION_TIMEOUT,
+            self._device_name,
+            UDP_PORT,
         )
         self._activated = False
         self._plaintext = framing
@@ -362,12 +419,38 @@ class K2Gateway:
         two-hub install the other hub's traffic silences the retry.  This tracks
         one command at a time.
         """
+        async with self._sync_lock:
+            loop = asyncio.get_running_loop()
+            # Records of an abandoned request would pass for those of this one
+            if (left := self._abandoned_until - loop.time()) > 0:
+                await asyncio.sleep(left)
+            try:
+                return await self._sync_devices()
+            finally:
+                if self._sync_stamp is not None:
+                    # Left early: the records can still arrive, and stay as old
+                    # as their request
+                    self._abandoned_until = loop.time() + _SYNC_COLLECT_SECONDS
+                    loop.call_later(
+                        _SYNC_COLLECT_SECONDS, self._end_collection, self._sync_stamp
+                    )
+
+    def _end_collection(self, stamp: int) -> None:
+        """Stop dating status records to an abandoned request."""
+        # A newer sync has a stamp of its own
+        if self._sync_stamp == stamp:
+            self._sync_stamp = None
+
+    async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
+        self._sync_stamp = next(self._stamps)
 
         crc = "00020000"
         tz = timezone_offset_code()
 
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, ""))
+        self._send(
+            build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, "")
+        )
         _LOGGER.debug("Sent CMD_CODE 54 sync request")
 
         # First a short listen, only long enough to tell "answering" from
@@ -385,7 +468,8 @@ class K2Gateway:
             if not self._activated:
                 _LOGGER.debug(
                     "No status records from %s and activation was never acked; "
-                    "re-activating before the retry", self._ip
+                    "re-activating before the retry",
+                    self._ip,
                 )
                 await self.activate()
             # A fresh msg_ID rather than the vendor's identical resend: if the
@@ -393,10 +477,15 @@ class K2Gateway:
             # on msg_ID would ignore a byte-identical retry.  No hub has been
             # seen doing that -- the reference hub answers duplicates in full --
             # but a fresh id costs nothing and does not depend on that holding.
-            self._send(build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, ""))
+            # The stamp stays that of the first request, its reply may still
+            # come and cannot be told apart from the one to the retry
+            self._send(
+                build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, "")
+            )
             _LOGGER.debug(
                 "No status records from %s within %.1f s; re-sent CMD_CODE 54",
-                self._ip, _SYNC_RETRY_AFTER,
+                self._ip,
+                _SYNC_RETRY_AFTER,
             )
             await asyncio.sleep(_SYNC_COLLECT_SECONDS)
             if not self._sync_buffer:
@@ -408,35 +497,45 @@ class K2Gateway:
                     self._ip,
                 )
 
-        result = dict(self._sync_buffer)
-        self._devices.update(result)
-        _LOGGER.debug("Sync complete (source=POLL): %d devices", len(result))
+        # The buffer only tells which devices the hub reported.  Their state is
+        # read from the cache, which may have received newer pushes meanwhile.
+        device_ids = list(self._sync_buffer)
+        # Records that show up from here on are broadcasts, which are news
+        self._sync_stamp = None
+        _LOGGER.debug("Sync complete (source=POLL): %d devices", len(device_ids))
 
         # The universal 14-char sync records only carry signal + battery for
         # CO2/TH devices — not actual measurements.  Query each one individually
         # via CMD_CODE 16 → 66 to populate co2_ppm, temperature_c, humidity_pct.
+        # Other devices with a temperature report their readings in the sync
+        # record, and their reply would replace that status with a shorter one.
         co2_th_ids = [
-            sid for sid, dev in result.items()
-            if any(c.key in {"co2", "temperature", "humidity"} for c in dev.profile.capabilities)
+            sid
+            for sid in device_ids
+            if any(c.key == "co2" for c in self._devices[sid].profile.capabilities)
         ]
         if co2_th_ids:
-            _LOGGER.debug("Querying CMD_CODE 16 for %d CO2/TH device(s): %s", len(co2_th_ids), co2_th_ids)
-            infos = await asyncio.gather(
+            _LOGGER.debug(
+                "Querying CMD_CODE 16 for %d CO2/TH device(s): %s",
+                len(co2_th_ids),
+                co2_th_ids,
+            )
+            # The responses are cached as they arrive
+            await asyncio.gather(
                 *(self.get_sub_device_info(sid) for sid in co2_th_ids),
                 return_exceptions=True,
             )
-            for sid, info in zip(co2_th_ids, infos, strict=True):
-                if isinstance(info, SubDevice):
-                    result[sid] = info
-                    self._devices[sid] = info
 
+        slots = {sid: self._slot_since.get(sid) for sid in device_ids}
         names = await self.sync_device_names()
         for sid, name in names.items():
-            if sid in result:
-                result[sid] = dataclasses.replace(result[sid], nickname=name)
-                self._devices[sid] = result[sid]
+            # A slot can be reused by another kind of device in the meantime
+            if sid in device_ids and self._slot_since.get(sid) == slots[sid]:
+                self._devices[sid] = dataclasses.replace(
+                    self._devices[sid], nickname=name
+                )
 
-        return result
+        return {sid: self._devices[sid] for sid in device_ids}
 
     async def sync_device_names(self) -> dict[int, str]:
         """Send CMD_CODE 24 and collect the CMD_CODE 17 name responses.
@@ -469,6 +568,10 @@ class K2Gateway:
         Returns a sub_id → nickname mapping; empty dict if the hub has no
         custom names set or never answered.
         """
+        async with self._name_lock:
+            return await self._sync_device_names()
+
+    async def _sync_device_names(self) -> dict[int, str]:
         self._name_buffer = {}
         # One budget for the whole operation, not one per attempt.  A retry that
         # reset the cap would let a hub that streams forever hold a Home
@@ -484,7 +587,8 @@ class K2Gateway:
             if attempt < _NAME_ATTEMPTS:
                 if time.monotonic() >= overall_deadline:
                     _LOGGER.debug(
-                        "CMD_CODE 24 hit the %.0f s cap; not re-asking", _NAME_MAX_SECONDS
+                        "CMD_CODE 24 hit the %.0f s cap; not re-asking",
+                        _NAME_MAX_SECONDS,
                     )
                     break
                 _LOGGER.debug(
@@ -495,18 +599,24 @@ class K2Gateway:
         result = dict(self._name_buffer)
         if complete:
             _LOGGER.debug("Name sync complete: %d nickname(s) found", len(result))
+            # A name that is not reported anymore was removed
+            for sid, device in self._devices.items():
+                if sid not in result and device.nickname is not None:
+                    self._devices[sid] = dataclasses.replace(device, nickname=None)
         elif result:
             # Partial results are indistinguishable from "the hub has no names
             # set" to the caller, so say so loudly rather than at debug level.
             _LOGGER.warning(
                 "CMD_CODE 24 name sync ended without NAME_OVER after %d attempt(s) "
                 "and %d nickname(s); the device list may be missing names",
-                _NAME_ATTEMPTS, len(result),
+                _NAME_ATTEMPTS,
+                len(result),
             )
         else:
             _LOGGER.debug(
                 "CMD_CODE 24 name sync timed out after %d attempt(s) "
-                "(no CMD_CODE 17 frames received)", _NAME_ATTEMPTS,
+                "(no CMD_CODE 17 frames received)",
+                _NAME_ATTEMPTS,
             )
         return result
 
@@ -523,9 +633,15 @@ class K2Gateway:
         self._name_event = asyncio.Event()
         self._name_last_frame = time.monotonic()
 
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 24, "00020000", "", ""))
+        self._send(
+            build_app_send(
+                self._device_name, self._next_msg_id(), 24, "00020000", "", ""
+            )
+        )
         _LOGGER.debug(
-            "Sent CMD_CODE 24 name sync request (attempt %d/%d)", attempt, _NAME_ATTEMPTS
+            "Sent CMD_CODE 24 name sync request (attempt %d/%d)",
+            attempt,
+            _NAME_ATTEMPTS,
         )
 
         complete = False
@@ -570,26 +686,31 @@ class K2Gateway:
         expectation here rather than as a symptom.
         """
         sub_id_hex = f"{sub_id:04X}"
-        self._send(build_app_send(
-            self._device_name,
-            self._next_msg_id(),
-            1,
-            rev_str1=sub_id_hex,
-            rev_str2=action,
-        ))
+        self._send(
+            build_app_send(
+                self._device_name,
+                self._next_msg_id(),
+                1,
+                rev_str1=sub_id_hex,
+                rev_str2=action,
+            )
+        )
         _LOGGER.debug("Sent device action: sub_id=%d action=%s", sub_id, action)
 
     async def get_gateway_info(self) -> GatewayInfo | None:
         """Send CMD_CODE 12 and return the first CMD_CODE 13 response."""
         future: asyncio.Future[GatewayInfo] = asyncio.get_running_loop().create_future()
         self._pending_gateway_info = future
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 12, "00", "00", ""))
+        self._send(
+            build_app_send(self._device_name, self._next_msg_id(), 12, "00", "00", "")
+        )
         try:
             return await asyncio.wait_for(future, timeout=_GATEWAY_INFO_TIMEOUT)
         except TimeoutError:
             _LOGGER.debug(
                 "No CMD_CODE 13 from %s within %.1f s; the hub is not answering commands",
-                self._ip, _GATEWAY_INFO_TIMEOUT,
+                self._ip,
+                _GATEWAY_INFO_TIMEOUT,
             )
             return None
         finally:
@@ -604,26 +725,51 @@ class K2Gateway:
         ``parse_sub_device_info_response`` decodes.
 
         This is called automatically by ``sync_devices`` for every device whose
-        profile includes CO2/TH capabilities, because the universal 14-char
+        profile includes a CO2 capability, because the universal 14-char
         CMD_CODE 55/56 sync records only carry signal + battery — not actual
         measurement readings.
 
         The ``existing`` device from the cache is passed to the parser so that
         ``raw_type`` and ``profile`` are inherited rather than re-derived, and
         any fields absent from the CMD_CODE 66 response are preserved.
+
+        When the previous query for this slot got no reply yet, this one is only
+        sent after that reply arrived or can no longer be expected.
         """
+        # One query per slot at a time, the responses cannot be told apart
+        async with self._sub_info_locks.setdefault(sub_id, asyncio.Lock()):
+            return await self._get_sub_device_info(sub_id)
+
+    async def _get_sub_device_info(self, sub_id: int) -> SubDevice | None:
         loop = asyncio.get_running_loop()
+        if open_query := self._open_queries.get(sub_id):
+            # Its reply may still come, and would pass for the one to this query
+            _, given_up_at, answered, _ = open_query
+            if (left := given_up_at - loop.time()) > 0:
+                await asyncio.wait([answered], timeout=left)
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
+        existing = self._devices.get(sub_id)
+        self._open_queries[sub_id] = (
+            next(self._stamps),
+            loop.time() + _SUB_INFO_REPLY_WINDOW,
+            loop.create_future(),
+            existing and existing.device_type,
+        )
         sub_id_hex = f"{sub_id:04X}"
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 16, sub_id_hex, "", ""))
+        self._send(
+            build_app_send(
+                self._device_name, self._next_msg_id(), 16, sub_id_hex, "", ""
+            )
+        )
         _LOGGER.debug("Sent CMD_CODE 16 sub-device info request for sub_id=%d", sub_id)
         try:
             return await asyncio.wait_for(future, timeout=_SUB_INFO_TIMEOUT)
         except TimeoutError:
             _LOGGER.debug(
                 "CMD_CODE 66 response timed out for sub_id=%d after %.1f s",
-                sub_id, _SUB_INFO_TIMEOUT,
+                sub_id,
+                _SUB_INFO_TIMEOUT,
             )
             return None
         finally:
@@ -649,7 +795,9 @@ class K2Gateway:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
         self._pending_acks[2] = future
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 2, "00", "", ""))
+        self._send(
+            build_app_send(self._device_name, self._next_msg_id(), 2, "00", "", "")
+        )
         _LOGGER.debug("Sent CMD_CODE 2 to open a pairing window")
         try:
             accepted = await asyncio.wait_for(future, timeout=_ACK_TIMEOUT)
@@ -657,9 +805,12 @@ class K2Gateway:
             _LOGGER.warning("Hub did not ACK the pairing request (CMD_CODE 2)")
             return False
         finally:
-            self._pending_acks.pop(2, None)
+            if self._pending_acks.get(2) is future:
+                del self._pending_acks[2]
         if not accepted:
-            _LOGGER.warning("Hub refused the pairing request (CMD_CODE 2 ACK was not OK)")
+            _LOGGER.warning(
+                "Hub refused the pairing request (CMD_CODE 2 ACK was not OK)"
+            )
         return accepted
 
     def cancel_pairing(self) -> None:
@@ -670,7 +821,9 @@ class K2Gateway:
         (``onCancelNetworking`` is guarded by ``mTimeOut``) — the hub is
         expected to close an expired window by itself.
         """
-        self._send(build_app_send(self._device_name, self._next_msg_id(), 7, "", "", ""))
+        self._send(
+            build_app_send(self._device_name, self._next_msg_id(), 7, "", "", "")
+        )
         _LOGGER.debug("Sent CMD_CODE 7 to close the pairing window")
 
     async def wait_for_new_device(
@@ -684,6 +837,13 @@ class K2Gateway:
         distinguishable from the caller itself being cancelled — which is the
         one case that has to close the join window.
         """
+        future = self._expect_new_device()
+        try:
+            return await self._await_new_device(future, timeout)
+        finally:
+            self._forget_new_device(future)
+
+    def _expect_new_device(self) -> asyncio.Future[PairingResult | None]:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[PairingResult | None] = loop.create_future()
         previous = self._pending_new_device
@@ -691,14 +851,20 @@ class K2Gateway:
             _LOGGER.debug("A pairing wait was already in flight; superseding it")
             previous.set_result(None)
         self._pending_new_device = future
+        return future
+
+    async def _await_new_device(
+        self, future: asyncio.Future[PairingResult | None], timeout: float
+    ) -> PairingResult | None:
         try:
             return await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError:
             _LOGGER.debug("No sub-device joined within %.0f s", timeout)
             return None
-        finally:
-            if self._pending_new_device is future:
-                self._pending_new_device = None
+
+    def _forget_new_device(self, future: asyncio.Future[PairingResult | None]) -> None:
+        if self._pending_new_device is future:
+            self._pending_new_device = None
 
     async def pair_new_device(
         self, timeout: float = PAIRING_TIMEOUT_SECONDS
@@ -713,32 +879,44 @@ class K2Gateway:
         time.  If the caller is cancelled the window is closed explicitly; a
         plain timeout leaves it to expire on its own, matching the app.
         """
-        if not await self.start_pairing():
-            return None
+        # Wait before opening the window: a device can join before the ACK
+        future = self._expect_new_device()
         try:
-            return await self.wait_for_new_device(timeout)
+            if not await self.start_pairing():
+                # The device may have joined while the ACK got lost
+                return future.result() if future.done() else None
+            return await self._await_new_device(future, timeout)
         except asyncio.CancelledError:
-            self.cancel_pairing()
+            # A later round owns the join window now
+            if self._pending_new_device is future:
+                self.cancel_pairing()
             raise
+        finally:
+            self._forget_new_device(future)
 
     # ── subscriptions ─────────────────────────────────────────────────────────
 
     def add_update_callback(self, cb: UpdateCallback) -> None:
+        """Call the callback on every device update."""
         self._callbacks.append(cb)
 
     def remove_update_callback(self, cb: UpdateCallback) -> None:
+        """Stop calling the callback."""
         self._callbacks.remove(cb)
 
     @property
     def devices(self) -> dict[int, SubDevice]:
+        """Return the known sub-devices by id."""
         return dict(self._devices)
 
     @property
     def ip(self) -> str:
+        """Return the IP address of the gateway."""
         return self._ip
 
     @property
     def device_name(self) -> str:
+        """Return the device name of the gateway."""
         return self._device_name
 
     @property
@@ -775,7 +953,9 @@ class K2Gateway:
         if obj.get("devID") == self._device_name and source_ip != self._ip:
             _LOGGER.info(
                 "Gateway %s answered from %s, not %s; following it to the new address",
-                self._device_name, source_ip, self._ip,
+                self._device_name,
+                source_ip,
+                self._ip,
             )
             self._ip = source_ip
 
@@ -823,7 +1003,10 @@ class K2Gateway:
             # unhandled CMD_CODE means the hub is talking and we are not
             # listening, while nothing at all means the hub is not talking.
             _LOGGER.debug(
-                "Unhandled frame from %s: action=%s CMD_CODE=%s", source_ip, action, cmd_code
+                "Unhandled frame from %s: action=%s CMD_CODE=%s",
+                source_ip,
+                action,
+                cmd_code,
             )
 
     def _on_push_update(self, obj: dict[str, Any]) -> None:
@@ -839,7 +1022,11 @@ class K2Gateway:
           other   →  unknown shape, logged only
         """
         msg = obj.get("msg", obj)
-        data_str2 = msg.get("data_str2") or msg.get("rev_str2") if isinstance(msg, dict) else None
+        data_str2 = (
+            msg.get("data_str2") or msg.get("rev_str2")
+            if isinstance(msg, dict)
+            else None
+        )
 
         if isinstance(data_str2, str) and len(data_str2) == 6:
             self._on_co2_th_push(obj)
@@ -849,29 +1036,10 @@ class K2Gateway:
         if device is None:
             return
 
-        # Thermostat devices (type 215 / GS361) repurpose the standard alarm bytes
-        # to carry valve state + temperature setpoint.  Enrich the SubDevice with
-        # the decoded thermostat fields so HA entities can read them directly.
-        if any(c.key == "valve" for c in device.profile.capabilities):
-            status = decode_thermostat_status(device.raw_status)
-            if status is not None:
-                device = dataclasses.replace(
-                    device,
-                    temperature_setpoint=status.setpoint_c,
-                    valve_open=status.valve_open,
-                    window_open=status.window_open,
-                    thermostat_mode=status.mode,
-                    # The TRV reports its measured room temperature in the same
-                    # field CO2/TH detectors use, so HA's temperature sensor
-                    # needs no device-specific wiring.
-                    temperature_c=status.current_temperature_c,
-                )
-
         # An 8-char status push carries only signal/battery/alarm, so anything
         # accumulated out-of-band (CO2/TH measurements, nickname) must survive.
-        device = _carry_forward(self._devices.get(device.sub_id), device)
+        device = self._store(device)
 
-        self._devices[device.sub_id] = device
         _LOGGER.info(
             "Push update received: sub_id=%d type=%s alarm=%s battery=%d%% signal=%d bars source=PUSH",
             device.sub_id,
@@ -882,6 +1050,52 @@ class K2Gateway:
         )
         for cb in self._callbacks:
             cb(device.sub_id, device, UpdateSource.PUSH)
+
+    def _store(
+        self,
+        report: SubDevice,
+        stamp: int | None = None,
+        carried: set[str] | None = None,
+    ) -> SubDevice:
+        """Merge a report into the cache and return the cached device.
+
+        Without a stamp the report is news.  A field that holds younger
+        information than the report keeps its value.  ``carried`` limits the
+        fields the report tells something about.
+        """
+        if stamp is None:
+            stamp = next(self._stamps)
+        sub_id = report.sub_id
+        existing = self._devices.get(sub_id)
+        if existing is not None:
+            since = self._slot_since.get(sub_id, 0)
+            if existing.device_type != report.device_type:
+                # Only information that is younger than the last that confirmed
+                # the type can change it
+                confirmed = self._field_stamps.get(sub_id, {}).get("device_type", 0)
+                since = max(since, confirmed)
+            if stamp < since:
+                # Asked before the device that is in the slot now took it
+                return existing
+        if existing is None or existing.device_type != report.device_type:
+            self._slot_since[sub_id] = stamp
+            self._field_stamps[sub_id] = {}
+        stamps = self._field_stamps.setdefault(sub_id, {})
+        device = _carry_forward(existing, report)
+        younger = {}
+        for field in dataclasses.fields(report):
+            if carried is not None and field.name not in carried:
+                continue
+            if getattr(report, field.name) is None:
+                continue
+            if stamps.get(field.name, 0) > stamp:
+                younger[field.name] = getattr(existing, field.name)
+            else:
+                stamps[field.name] = stamp
+        if younger:
+            device = dataclasses.replace(device, **younger)
+        self._devices[sub_id] = device
+        return device
 
     def _on_co2_th_push(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 19 push from a CO2/temp/humidity device.
@@ -914,12 +1128,25 @@ class K2Gateway:
 
         result = decode_co2_th_measurement(data_str2)
         if result is None:
-            _LOGGER.debug("CMD_CODE 19 CO2/TH: unknown tag in data_str2=%r sub_id=%d", data_str2, sub_id)
+            _LOGGER.debug(
+                "CMD_CODE 19 CO2/TH: unknown tag in data_str2=%r sub_id=%d",
+                data_str2,
+                sub_id,
+            )
             return
 
         existing = self._devices.get(sub_id)
         if existing is None:
-            _LOGGER.debug("CMD_CODE 19 CO2/TH: sub_id=%d not in cache yet, skipping", sub_id)
+            _LOGGER.debug(
+                "CMD_CODE 19 CO2/TH: sub_id=%d not in cache yet, skipping", sub_id
+            )
+            return
+
+        wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
+        if wire_type not in (None, existing.device_type):
+            _LOGGER.debug(
+                "CMD_CODE 19 CO2/TH: sub_id=%d is about another device", sub_id
+            )
             return
 
         field, value = result
@@ -931,13 +1158,54 @@ class K2Gateway:
             device = dataclasses.replace(existing, humidity_pct=float(value))
         else:
             return
-        self._devices[sub_id] = device
+        carried = {field, "device_type"} if wire_type else {field}
+        device = self._store(device, carried=carried)
         _LOGGER.info(
             "Push update (CO2/TH) received: sub_id=%d %s=%s source=PUSH",
-            sub_id, field, value,
+            sub_id,
+            field,
+            value,
         )
         for cb in self._callbacks:
             cb(sub_id, device, UpdateSource.PUSH)
+
+    def _answered_stamp(self, sub_id: int, wire_type: str | None) -> int | None:
+        """Return the stamp of the query that a reply about ``wire_type`` answers.
+
+        A reply about another type than was asked about is not the answer, so
+        the query stays open; the reply is dated to it all the same.  A reply
+        without open query belongs to the last answered one.
+        """
+        if open_query := self._open_queries.get(sub_id):
+            stamp, _, answered, queried = open_query
+            if queried and wire_type and wire_type != queried:
+                return stamp
+            del self._open_queries[sub_id]
+            self._replied_stamps[sub_id] = stamp
+            if not answered.done():
+                answered.set_result(None)
+        return self._replied_stamps.get(sub_id)
+
+    def _is_retransmission(self, sub_id: int, msg: dict[str, Any]) -> bool:
+        """Return whether the hub sent this reply before, and remember it.
+
+        The hub repeats a frame with its own message number when it missed the
+        acknowledgement.  Frames without a number cannot be recognised.
+        """
+        if (msg_id := msg.get("msg_ID")) is None:
+            return False
+        keys = ("data_str1", "data_str2", "rev_str1", "rev_str2")
+        frame = (msg_id, *(msg.get(key) for key in keys))
+        now = time.monotonic()
+        recent = {
+            known: until
+            for known, until in self._recent_replies.get(sub_id, {}).items()
+            if now < until
+        }
+        repeated = frame in recent
+        recent[frame] = now + _SUB_INFO_REPLY_WINDOW
+        self._recent_replies[sub_id] = recent
+        return repeated
 
     def _on_sub_device_info(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 66 sub-device info response.
@@ -963,15 +1231,46 @@ class K2Gateway:
         except ValueError:
             return
 
+        if self._is_retransmission(sub_id, msg):
+            return
+
+        wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
+        # Taken before the reply can be dropped, it answers a query either way
+        stamp = self._answered_stamp(sub_id, wire_type)
+        if stamp is not None and stamp < self._slot_since.get(sub_id, 0):
+            _LOGGER.debug(
+                "CMD_CODE 66: sub_id=%d was asked before the device took the slot",
+                sub_id,
+            )
+            return
+
         existing = self._devices.get(sub_id)
-        device = parse_sub_device_info_response(obj, existing)
+        if existing is not None and wire_type not in (None, existing.device_type):
+            _LOGGER.debug("CMD_CODE 66: sub_id=%d is about another device", sub_id)
+            return
+        # Readings the response does not hold are left unset, _store keeps the
+        # cached ones without dating them as new
+        device = parse_sub_device_info_response(
+            obj,
+            existing
+            and dataclasses.replace(
+                existing, co2_ppm=None, temperature_c=None, humidity_pct=None
+            ),
+        )
         if device is None:
             return
 
-        self._devices[sub_id] = device
+        carried = None
+        if wire_type is None:
+            # An inherited type does not confirm what is in the slot
+            carried = {f.name for f in dataclasses.fields(device)} - {"device_type"}
+        device = self._store(device, stamp, carried)
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",
-            sub_id, device.co2_ppm, device.temperature_c, device.humidity_pct,
+            sub_id,
+            device.co2_ppm,
+            device.temperature_c,
+            device.humidity_pct,
         )
         future = self._pending_sub_info.get(sub_id)
         if future is not None and not future.done():
@@ -989,7 +1288,7 @@ class K2Gateway:
 
         **An APP_SEND does not reliably draw an ACK.**  A parity run against the
         reference hub (``tools/k2_app_parity.py``, 2026-09-10) sent 14 commands
-        — 9 × CMD_CODE 54, 3 × 24, 2 × 12 — and received zero CMD_CODE 11 frames
+        — 9 x CMD_CODE 54, 3 x 24, 2 x 12 — and received zero CMD_CODE 11 frames
         in reply.  Each command was answered directly with its data frame (55,
         17, 13) or not at all.  CMD_CODE 2 is the one code confirmed to ACK, via
         the app's own ``getAnswerResult`` gate on the pairing countdown, and
@@ -1017,7 +1316,9 @@ class K2Gateway:
         # that trace is the whole diagnosis: an ACKed sync that returns no
         # records means the hub processed the request and its device table is
         # genuinely empty, while an un-ACKed one means it never listened.
-        _LOGGER.debug("ACK for CMD_CODE %d: %s", acked_code, "OK" if accepted else data_str2)
+        _LOGGER.debug(
+            "ACK for CMD_CODE %d: %s", acked_code, "OK" if accepted else data_str2
+        )
         future = self._pending_acks.get(acked_code)
         if future is None or future.done():
             return
@@ -1038,8 +1339,12 @@ class K2Gateway:
         already_known = device.sub_id in self._devices
         # A detector re-paired into its old slot keeps what was learned about it
         # before — the join frame carries no measurements and no nickname.
-        device = _carry_forward(self._devices.get(device.sub_id), device)
-        self._devices[device.sub_id] = device
+        # Responses to earlier requests are about what was in the slot before.
+        # Their stamps are kept, so they are recognised as older than the join
+        stamp = next(self._stamps)
+        self._slot_since[device.sub_id] = stamp
+        self._field_stamps.pop(device.sub_id, None)
+        device = self._store(device, stamp)
         _LOGGER.info(
             "Sub-device joined: sub_id=%d type=%s profile=%s already_known=%s source=PAIRED",
             device.sub_id,
@@ -1087,7 +1392,9 @@ class K2Gateway:
         # what makes it diagnosable off a user's log.
         _LOGGER.debug(
             "Name record: sub_id_field=%s len=%d raw=%s",
-            data_str2[:4] or "(empty)", len(data_str2), data_str2,
+            data_str2[:4] or "(empty)",
+            len(data_str2),
+            data_str2,
         )
         result = decode_device_name(data_str2)
         if result is None:
@@ -1107,7 +1414,10 @@ class K2Gateway:
                 _LOGGER.warning(
                     "CMD_CODE 17 name record is %d chars, expected %d: %s -- "
                     "sub-device %s will have no nickname",
-                    len(data_str2), _NAME_RECORD_LEN, data_str2, data_str2[:4] or "(empty)",
+                    len(data_str2),
+                    _NAME_RECORD_LEN,
+                    data_str2,
+                    data_str2[:4] or "(empty)",
                 )
         else:
             sub_id, name = result
@@ -1121,11 +1431,10 @@ class K2Gateway:
             "Sync response received: %d device records in this packet source=POLL",
             len(devices),
         )
-        for sub_id, device in devices.items():
+        for sub_id, record in devices.items():
             # A 14-char sync record reports only signal/battery/alarm; without
             # this the periodic re-sync would wipe measurements and nicknames.
-            device = _carry_forward(self._devices.get(sub_id), device)
-            self._devices[sub_id] = device
+            device = self._store(record, self._sync_stamp)
             for cb in self._callbacks:
                 cb(sub_id, device, UpdateSource.POLL)
 
@@ -1144,7 +1453,9 @@ class K2Gateway:
             _LOGGER.warning("Attempted to send before connect(); message dropped")
             return
         _LOGGER.debug("Sending to %s: %s", self._ip, message)
-        self._transport.sendto(encode_message(message, self._plaintext), (self._ip, UDP_PORT))
+        self._transport.sendto(
+            encode_message(message, self._plaintext), (self._ip, UDP_PORT)
+        )
 
     def _next_msg_id(self) -> int:
         self._msg_id = (self._msg_id + 1) % 1_000_000
@@ -1152,6 +1463,7 @@ class K2Gateway:
 
 
 # ── discovery ─────────────────────────────────────────────────────────────────
+
 
 def _responder(obj: dict[str, Any]) -> str | None:
     """Return the devID of a hub answering a discovery broadcast, if this is one.
@@ -1200,7 +1512,9 @@ async def _discover(
     handle = await open_sniffer(_sniff)
     try:
         for plaintext in (False, True):
-            handle.sendto(encode_message(build_discovery(), plaintext), (broadcast, UDP_PORT))
+            handle.sendto(
+                encode_message(build_discovery(), plaintext), (broadcast, UDP_PORT)
+            )
         _LOGGER.debug("Sent discovery broadcast to %s", broadcast)
         # first_only leaves `done` unresolved when nothing answers, and
         # collect-everything never resolves it at all, so in both cases the

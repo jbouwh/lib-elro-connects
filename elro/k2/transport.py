@@ -45,11 +45,11 @@ broadcast is answered by hubs that are by definition not yet registered.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 import socket as _socket
-import weakref
-from collections.abc import Callable
 from typing import Any
+import weakref
 
 from elro.k2.protocol import (
     PLAINTEXT_MARKER,
@@ -75,12 +75,18 @@ class _SharedSocket(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self._transport: asyncio.DatagramTransport | None = None
         self._lock = asyncio.Lock()
+        # Calls of acquire that hold or wait for the lock
+        self._acquiring = 0
         self._listeners: dict[str, Listener] = {}
         self._sniffers: list[Listener] = []
         self._refs = 0
         # Distinguishes a close we asked for from one the OS forced on us, so
         # a routine unload does not log a warning about losing the connection.
         self._closing = False
+        # Set while a closed transport still holds the port
+        self._closed: asyncio.Future[None] | None = None
+        # The loop of the socket, weak as the sockets are kept per loop
+        self._loop: weakref.ref[asyncio.AbstractEventLoop] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -90,12 +96,17 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     async def acquire(self) -> None:
         """Take a reference, binding the socket if this is the first one."""
-        async with self._lock:
-            if self._transport is not None:
+        self._acquiring += 1
+        try:
+            async with self._lock:
+                if self._transport is None:
+                    await self._bind()
                 self._refs += 1
-                return
-            await self._bind()
-            self._refs += 1
+        finally:
+            self._acquiring -= 1
+            if not self._acquiring:
+                # A lock that was waited for keeps a reference to the event loop
+                self._lock = asyncio.Lock()
 
     def release(self) -> None:
         """Drop a reference, closing the socket once the last one goes."""
@@ -103,6 +114,11 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._refs > 0 or self._transport is None:
             return
         self._closing = True
+        # The transport keeps its loop alive.  A loop that is not running
+        # closes the socket before anything that is started on it later, and if
+        # it is closed instead, a pending future would keep it alive.
+        loop = self._loop()
+        self._closed = loop.create_future() if loop.is_running() else None
         self._transport.close()
         self._transport = None
         _LOGGER.debug("Shared UDP socket on port %d closed", UDP_PORT)
@@ -110,25 +126,29 @@ class _SharedSocket(asyncio.DatagramProtocol):
     async def _bind(self) -> None:
         """Bind 0.0.0.0:1025.
 
-        SO_REUSEADDR is kept from the per-gateway implementation so that a
-        reload (unload then immediate setup) can rebind before the OS has fully
-        released the previous socket: ``transport.close()`` is non-blocking and
-        the port can still count as in use until the next event-loop iteration
-        processes it.  Note that it no longer papers over *this* library
-        double-binding — there is only ever one socket now — so an EADDRINUSE
-        here means something else on the host holds port 1025, which is a real
-        error worth surfacing.
+        The bind is exclusive, without SO_REUSEADDR: another process on the port
+        would silently take over the replies of the hub.  After a reload, first
+        wait for the previous transport to release the port.
         """
+        if self._closed is not None:
+            # Shielded: a cancelled reconnect must not cancel the shared future
+            await asyncio.shield(self._closed)
         loop = asyncio.get_running_loop()
+        self._loop = weakref.ref(loop)
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
-        # Replaces allow_broadcast=, which cannot be passed alongside sock= in
-        # Python 3.14+.  Needed for the discovery broadcast.
-        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
-        sock.setblocking(False)
-        sock.bind(("0.0.0.0", UDP_PORT))
-        self._closing = False
-        await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        try:
+            if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+                sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
+            # Replaces allow_broadcast=, which cannot be passed alongside sock= in
+            # Python 3.14+.  Needed for the discovery broadcast.
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind(("0.0.0.0", UDP_PORT))  # noqa: S104, for broadcasts
+            self._closing = False
+            await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        except BaseException:
+            sock.close()
+            raise
         _LOGGER.debug("Shared UDP socket bound to port %d", UDP_PORT)
 
     # ── registration ──────────────────────────────────────────────────────────
@@ -138,7 +158,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
             _LOGGER.warning(
                 "A gateway named %r is already receiving on port %d; the new "
                 "registration replaces it",
-                device_name, UDP_PORT,
+                device_name,
+                UDP_PORT,
             )
         self._listeners[device_name] = listener
 
@@ -179,7 +200,9 @@ class _SharedSocket(asyncio.DatagramProtocol):
             # straight from the log.
             _LOGGER.debug(
                 "Undecodable %d-byte datagram from %s: %r",
-                len(data), addr[0], text[:200],
+                len(data),
+                addr[0],
+                text[:200],
             )
             return
         self.dispatch(obj, addr[0])
@@ -189,6 +212,12 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._closing:
+            # Waiters hold the future themselves, keeping it would keep the event
+            # loop alive
+            closed, self._closed = self._closed, None
+            if closed is not None and not closed.done():
+                # The socket is closed right after this callback returns
+                closed.set_result(None)
             return
         _LOGGER.warning("UDP connection lost: %s", exc)
         self._transport = None
@@ -216,7 +245,9 @@ class _SharedSocket(asyncio.DatagramProtocol):
                 # not ask is exactly the cross-talk this routing exists to stop.
                 _LOGGER.debug(
                     "Dropping frame from %s for unknown devID %r (registered: %s)",
-                    source_ip, dev_id, ", ".join(sorted(self._listeners)) or "none",
+                    source_ip,
+                    dev_id,
+                    ", ".join(sorted(self._listeners)) or "none",
                 )
             return
 
@@ -228,7 +259,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
             _LOGGER.debug(
                 "Dropping frame from %s with no devID; %d gateways are registered "
                 "so there is no way to tell which one it belongs to",
-                source_ip, len(self._listeners),
+                source_ip,
+                len(self._listeners),
             )
 
     # ── sending ───────────────────────────────────────────────────────────────
@@ -256,15 +288,18 @@ class K2Transport:
         listener: Listener,
         device_name: str | None,
     ) -> None:
+        """Initialize the handle."""
         self._shared = shared
         self._listener = listener
         self._device_name = device_name
         self._closed = False
 
     def sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
+        """Send a packet over the shared socket."""
         self._shared.sendto(payload, addr)
 
     def close(self) -> None:
+        """Unregister this user and release the socket."""
         if self._closed:
             return
         self._closed = True

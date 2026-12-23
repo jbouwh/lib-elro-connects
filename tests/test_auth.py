@@ -2,10 +2,9 @@
 
 # pylint: disable=line-too-long,redefined-outer-name,protected-access
 
-
+import json
 from unittest.mock import AsyncMock, patch
 
-import json
 import aiohttp
 import pytest
 

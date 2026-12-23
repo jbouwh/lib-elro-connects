@@ -28,7 +28,10 @@ def test_same_status_gives_the_same_data(state):
     )[1]
     del k1["device_status_data"]
     k2 = device_data(parse_status_record(f"010013{'4'}057{state}00"))
-    assert k2 == k1 | {"device_value": k2["device_value"], "device_value_data": k2["device_value_data"]}
+    assert k2 == k1 | {
+        "device_value": k2["device_value"],
+        "device_value_data": k2["device_value_data"],
+    }
 
 
 async def test_k1_test_alarm_depends_on_the_device_type():
@@ -49,7 +52,7 @@ async def test_k2_actions_come_from_the_device_profile():
     hub = K2Hub("192.0.2.1", "ST_1234567890")
     sent = []
     hub.gateway.send_device_action = lambda *args: sent.append(args)
-    hub.gateway._devices = {1: parse_status_record("01001340" "57AA00")}
+    hub.gateway._devices = {1: parse_status_record("0100134057AA00")}
     await hub.test_alarm(1)
     await hub.silence_alarm(1)
     assert sent == [(1, "17000000"), (1, "50000000")]

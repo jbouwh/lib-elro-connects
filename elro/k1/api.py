@@ -3,20 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import json
 import logging
-from typing import Mapping, cast, Any, TypedDict
+from typing import Any, TypedDict, cast
 
-from elro.k1.command import (
-    Command,
-    CommandAttributes,
-    ACK_APP,
-    CMD_CONNECT,
-)
 from elro.hub import HubConnectionError
-from elro.utils import (
-    validate_json,
-)
+from elro.k1.command import ACK_APP, CMD_CONNECT, Command, CommandAttributes
+from elro.utils import validate_json
 
 ATTR_BIND = "BIND"
 ATTR_KEY = "KEY"
@@ -35,6 +29,7 @@ class K1UDPHandler(asyncio.BaseProtocol):
     """UDP test class."""
 
     def __init__(self, message, on_con_lost, datagram_data):
+        """Initialize the protocol."""
         self.message = message
         self.on_con_lost = on_con_lost
         self._transport = None
@@ -42,7 +37,7 @@ class K1UDPHandler(asyncio.BaseProtocol):
         self.last_exc = None
 
     def connection_made(self, transport):
-        """Connection made."""
+        """Send the message once the socket is open."""
         self._transport = transport
         self._transport.sendto(self.message)
 
@@ -57,11 +52,11 @@ class K1UDPHandler(asyncio.BaseProtocol):
 
     def error_received(self, exc):
         """Error received."""
-        print("Error received:", exc)
+        _LOGGER.warning("Error received: %s", exc)
         self.last_exc = exc
 
     def connection_lost(self, exc):
-        """Connection lost."""
+        """Handle the loss of the connection."""
         self.last_exc = exc
         self.on_con_lost.set_result(True)
         if not self.datagram_data.done():
@@ -78,11 +73,12 @@ class K1:
         """K1 exception class."""
 
         def __init__(self, message: str = "K1 connection error") -> None:
+            """Initialize the exception."""
             self.message = message
             super().__init__(self.message)
 
     class Reponse(TypedDict):
-        """API Response class"""
+        """API response."""
 
         received: int
 
@@ -102,7 +98,7 @@ class K1:
         """Connect to the K1 hub."""
 
         def _store_session(self, data: str) -> None:
-            """Stores the session details."""
+            """Store the session details."""
             if data:
                 self._session = {}
                 for line in data.rstrip().split("\n"):
@@ -122,7 +118,7 @@ class K1:
         payload = (CMD_CONNECT + self._k1_id).encode("utf-8")
         await self._lock.acquire()
         try:
-            self._transport, self._protocol = await self._loop.create_datagram_endpoint(  # type: ignore
+            self._transport, self._protocol = await self._loop.create_datagram_endpoint(  # type: ignore[assignment]
                 lambda: K1UDPHandler(payload, on_conn_lost, datagram_data),
                 remote_addr=self._remoteaddress,
             )
@@ -134,7 +130,7 @@ class K1:
                 "No data received, cannot connect to "
                 f"hub {self._remoteaddress[0]} with id {self._k1_id}."
             )
-        except (ValueError, asyncio.TimeoutError) as exception:
+        except (TimeoutError, ValueError) as exception:
             raise K1.K1ConnectionError(
                 "Not received the expected result, cannot connect to "
                 f"hub {self._remoteaddress[0]} with id {self._k1_id}."
@@ -181,7 +177,8 @@ class K1:
 
     def _prepare_command(self, command_data: dict) -> bytes:
         """
-        Construct a valid message from data
+        Construct a valid message from data.
+
         :param data: A string containing data to be send to the K1
         :return: A json message
         """
@@ -275,7 +272,7 @@ class K1:
                 else:
                     self._transport.sendto(ACK_APP.encode("utf-8"))
                     break
-        except (ValueError, asyncio.TimeoutError, asyncio.CancelledError) as exception:
+        except (TimeoutError, ValueError, asyncio.CancelledError) as exception:
             self._session = {}
             raise K1.K1ConnectionError(
                 "Not received the expected result, cannot connect to "

@@ -72,13 +72,16 @@ def test_trim_json_nested_object() -> None:
     assert obj["msg"]["CMD_CODE"] == 12
 
 
-@pytest.mark.parametrize("builder,args", [
-    (build_discovery, ()),
-    (build_discovery, ("MY_DEVICE",)),
-    (build_activation, ("MY_DEVICE",)),
-    (build_app_send, ("DEV", 1, 54, "00020000", "000200", "")),
-    (build_ack, ("DEV", 42, 11)),
-])
+@pytest.mark.parametrize(
+    ("builder", "args"),
+    [
+        (build_discovery, ()),
+        (build_discovery, ("MY_DEVICE",)),
+        (build_activation, ("MY_DEVICE",)),
+        (build_app_send, ("DEV", 1, 54, "00020000", "000200", "")),
+        (build_ack, ("DEV", 42, 11)),
+    ],
+)
 def test_builders_produce_valid_json(builder, args) -> None:  # type: ignore[no-untyped-def]
     result = builder(*args)
     parsed = json.loads(result)

@@ -22,7 +22,7 @@
       "extensions": [
         "ms-python.python",
         "ms-python.vscode-pylance",
-        "ms-python.black-formatter",
+        "charliermarsh.ruff",
         "ms-python.pylint",
         "visualstudioexptteam.vscodeintellicode",
         "redhat.vscode-yaml",
@@ -47,7 +47,7 @@
         },
         "terminal.integrated.defaultProfile.linux": "zsh",
         "[python]": {
-          "editor.defaultFormatter": "ms-python.black-formatter"
+          "editor.defaultFormatter": "charliermarsh.ruff"
         }
       }
     }
