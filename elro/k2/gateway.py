@@ -212,6 +212,8 @@ class K2Gateway:
         self._name_last_frame: float = 0.0
         # Sub-device info state: one future per sub_id, set while CMD_CODE 16 is in flight
         self._pending_sub_info: dict[int, asyncio.Future[SubDevice]] = {}
+        # What was pushed for a sub device while its info was being queried
+        self._pushed_during_query: dict[int, dict[str, Any]] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
         # Command ACK state: one future per awaited CMD_CODE, resolved by CMD_CODE 11
@@ -647,6 +649,7 @@ class K2Gateway:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
+        self._pushed_during_query[sub_id] = {}
         sub_id_hex = f"{sub_id:04X}"
         self._send(build_app_send(self._device_name, self._next_msg_id(), 16, sub_id_hex, "", ""))
         _LOGGER.debug("Sent CMD_CODE 16 sub-device info request for sub_id=%d", sub_id)
@@ -660,6 +663,7 @@ class K2Gateway:
             return None
         finally:
             self._pending_sub_info.pop(sub_id, None)
+            self._pushed_during_query.pop(sub_id, None)
 
     # ── pairing ───────────────────────────────────────────────────────────────
 
@@ -902,6 +906,15 @@ class K2Gateway:
         if device is None:
             return
 
+        self._note_push(
+            device.sub_id,
+            {
+                f.name: value
+                for f in dataclasses.fields(device)
+                if (value := getattr(device, f.name)) is not None
+            },
+        )
+
         # An 8-char status push carries only signal/battery/alarm, so anything
         # accumulated out-of-band (CO2/TH measurements, nickname) must survive.
         device = _carry_forward(self._devices.get(device.sub_id), device)
@@ -917,6 +930,11 @@ class K2Gateway:
         )
         for cb in self._callbacks:
             cb(device.sub_id, device, UpdateSource.PUSH)
+
+    def _note_push(self, sub_id: int, values: dict[str, Any]) -> None:
+        """Remember a push that a pending query response must not overwrite."""
+        if (pushed := self._pushed_during_query.get(sub_id)) is not None:
+            pushed.update(values)
 
     def _on_co2_th_push(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 19 push from a CO2/temp/humidity device.
@@ -966,6 +984,7 @@ class K2Gateway:
             device = dataclasses.replace(existing, humidity_pct=float(value))
         else:
             return
+        self._note_push(sub_id, {field: getattr(device, field)})
         self._devices[sub_id] = device
         _LOGGER.info(
             "Push update (CO2/TH) received: sub_id=%d %s=%s source=PUSH",
@@ -1004,6 +1023,9 @@ class K2Gateway:
             return
 
         device = _carry_forward(existing, device)
+        # The response can be older than what was pushed after the query was sent
+        if pushed := self._pushed_during_query.get(sub_id):
+            device = dataclasses.replace(device, **pushed)
         self._devices[sub_id] = device
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",

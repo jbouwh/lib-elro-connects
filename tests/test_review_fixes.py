@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import json
+import socket
 from unittest.mock import AsyncMock
 
 import pytest
@@ -186,13 +187,15 @@ async def test_cancelled_connect_releases_the_socket(monkeypatch):
 async def test_cancelled_reconnect_does_not_block_the_port(monkeypatch):
     monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
     shared = transport_mod._SharedSocket()
-    await shared.acquire()
-    shared.release()
+    # The previous transport has not released the port yet
+    closed = shared._closed = asyncio.get_running_loop().create_future()
     task = asyncio.ensure_future(shared.acquire())
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert not closed.cancelled()
+    closed.set_result(None)
     await shared.acquire()
     shared.release()
 
@@ -288,3 +291,52 @@ def test_short_thermostat_status_keeps_the_temperature():
 
     assert existing.temperature_c is not None
     assert device.temperature_c == existing.temperature_c
+
+
+def test_close_without_a_running_loop(monkeypatch):
+    monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
+    loop = asyncio.new_event_loop()
+    try:
+
+        async def open_sniffer():
+            handle = await transport_mod.open_sniffer(lambda *_: None)
+            sock = handle._shared._transport.get_extra_info("sockname")
+            return handle, sock[1]
+
+        handle, port = loop.run_until_complete(open_sniffer())
+        handle.close()
+        loop.run_until_complete(asyncio.sleep(0))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("0.0.0.0", port))
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    ("push", "attribute", "value"),
+    [
+        (frame(19, "00010018", "0801F4"), "co2_ppm", 500),
+        (frame(19, "00010018", "04575500"), "alarm_state", AlarmState.ALARM),
+    ],
+)
+async def test_query_response_keeps_a_newer_push(push, attribute, value):
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+    task = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_push_update(push)
+    gateway._on_sub_device_info(
+        frame(66, "00010018", "0457AA0000D2040037080190000000")
+    )
+
+    assert getattr(await task, attribute) == value
+    assert getattr(gateway.devices[1], attribute) == value
+
+
+def test_zero_reading_of_a_temperature_sensor_is_not_a_deleted_slot():
+    device = parse_status_record("01" + "0102" + "4" + "0" + "57" + "0000")
+
+    data = device_data(device)
+    assert (data["temperature"], data["humidity"]) == (0, 0)
+    # A slot without a battery level is empty
+    assert parse_status_record("01" + "0102" + "0" + "0" + "00" + "0000") is None

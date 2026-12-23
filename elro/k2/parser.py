@@ -153,7 +153,13 @@ def parse_status_record(record: str) -> SubDevice | None:
     if raw_type.upper() == "FFFF":
         return None
     trailing = record[10:14]
-    if trailing.upper() == "0000" and raw_type.upper() not in _NO_DELETE_TYPES:
+    # The trailing word of a temperature sensor holds its readings, both can be 0
+    reading = normalize_type(raw_type) == "102" and record[8:10] != "00"
+    if (
+        trailing == "0000"
+        and not reading
+        and raw_type.upper() not in _NO_DELETE_TYPES
+    ):
         return None
 
     device_type = normalize_type(raw_type)
