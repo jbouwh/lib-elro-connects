@@ -386,19 +386,32 @@ async def test_the_right_device_name_does_activate() -> None:
     assert gw._activation_ack.done()
 
 
-def test_a_closed_loop_can_be_collected() -> None:
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_closed_loop_can_be_collected(fails: bool) -> None:
     """The shared socket of a loop must not keep that loop alive."""
+
+    async def no_endpoint(*args: Any, **kwargs: Any) -> None:
+        # Fail after an await, so the second opening waits for the lock
+        await asyncio.sleep(0)
+        raise OSError("no endpoint")
 
     async def cycle() -> None:
         # Two openings at once, so the lock is waited for
-        handles = await asyncio.gather(
-            open_transport(HOUSE, _Recorder()), open_transport(GARAGE, _Recorder())
+        results = await asyncio.gather(
+            open_transport(HOUSE, _Recorder()),
+            open_transport(GARAGE, _Recorder()),
+            return_exceptions=True,
         )
-        for handle in handles:
+        if fails:
+            assert all(isinstance(result, OSError) for result in results)
+            return
+        for handle in results:
             handle.close()
         await asyncio.sleep(0)
 
     loop = asyncio.new_event_loop()
+    if fails:
+        loop.create_datagram_endpoint = no_endpoint  # type: ignore[method-assign]
     loop.run_until_complete(cycle())
     loop.close()
     reference = weakref.ref(loop)

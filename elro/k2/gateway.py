@@ -41,6 +41,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 import dataclasses
+import itertools
 import logging
 import time
 from typing import Any
@@ -205,6 +206,16 @@ class K2Gateway:
         self._name_last_frame: float = 0.0
         # Sub-device info state: one future per sub_id, set while CMD_CODE 16 is in flight
         self._pending_sub_info: dict[int, asyncio.Future[SubDevice]] = {}
+        self._sub_info_locks: dict[int, asyncio.Lock] = {}
+        # The hub answers at its own pace, so a response can hold older
+        # information than what was received before it.  Every update is dated:
+        # a push when it arrives, a response when its request was sent.
+        self._stamps = itertools.count(1)
+        self._field_stamps: dict[int, dict[str, int]] = {}
+        # Since when a slot holds the device that is in it now
+        self._slot_since: dict[int, int] = {}
+        self._sync_stamp: int | None = None
+        self._query_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
         # Command ACK state: one future per awaited CMD_CODE, resolved by CMD_CODE 11
@@ -393,7 +404,11 @@ class K2Gateway:
         one command at a time.
         """
         async with self._sync_lock:
-            return await self._sync_devices()
+            self._sync_stamp = next(self._stamps)
+            try:
+                return await self._sync_devices()
+            finally:
+                self._sync_stamp = None
 
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
@@ -686,9 +701,15 @@ class K2Gateway:
         ``raw_type`` and ``profile`` are inherited rather than re-derived, and
         any fields absent from the CMD_CODE 66 response are preserved.
         """
+        # One query per slot at a time, the responses cannot be told apart
+        async with self._sub_info_locks.setdefault(sub_id, asyncio.Lock()):
+            return await self._get_sub_device_info(sub_id)
+
+    async def _get_sub_device_info(self, sub_id: int) -> SubDevice | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
+        self._query_stamps[sub_id] = next(self._stamps)
         sub_id_hex = f"{sub_id:04X}"
         self._send(
             build_app_send(
@@ -971,9 +992,8 @@ class K2Gateway:
 
         # An 8-char status push carries only signal/battery/alarm, so anything
         # accumulated out-of-band (CO2/TH measurements, nickname) must survive.
-        device = _carry_forward(self._devices.get(device.sub_id), device)
+        device = self._store(device)
 
-        self._devices[device.sub_id] = device
         _LOGGER.info(
             "Push update received: sub_id=%d type=%s alarm=%s battery=%d%% signal=%d bars source=PUSH",
             device.sub_id,
@@ -984,6 +1004,45 @@ class K2Gateway:
         )
         for cb in self._callbacks:
             cb(device.sub_id, device, UpdateSource.PUSH)
+
+    def _store(
+        self,
+        report: SubDevice,
+        stamp: int | None = None,
+        carried: set[str] | None = None,
+    ) -> SubDevice:
+        """Merge a report into the cache and return the cached device.
+
+        Without a stamp the report is news.  A field that holds younger
+        information than the report keeps its value.  ``carried`` limits the
+        fields the report tells something about.
+        """
+        if stamp is None:
+            stamp = next(self._stamps)
+        sub_id = report.sub_id
+        existing = self._devices.get(sub_id)
+        if existing is not None and stamp < self._slot_since.get(sub_id, 0):
+            # Asked before the device that is in the slot now took it
+            return existing
+        if existing is None or existing.device_type != report.device_type:
+            self._slot_since[sub_id] = stamp
+            self._field_stamps[sub_id] = {}
+        stamps = self._field_stamps.setdefault(sub_id, {})
+        device = _carry_forward(existing, report)
+        younger = {}
+        for field in dataclasses.fields(report):
+            if carried is not None and field.name not in carried:
+                continue
+            if getattr(report, field.name) is None:
+                continue
+            if stamps.get(field.name, 0) > stamp:
+                younger[field.name] = getattr(existing, field.name)
+            else:
+                stamps[field.name] = stamp
+        if younger:
+            device = dataclasses.replace(device, **younger)
+        self._devices[sub_id] = device
+        return device
 
     def _on_co2_th_push(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 19 push from a CO2/temp/humidity device.
@@ -1039,7 +1098,7 @@ class K2Gateway:
             device = dataclasses.replace(existing, humidity_pct=float(value))
         else:
             return
-        self._devices[sub_id] = device
+        device = self._store(device, carried={field})
         _LOGGER.info(
             "Push update (CO2/TH) received: sub_id=%d %s=%s source=PUSH",
             sub_id,
@@ -1078,8 +1137,7 @@ class K2Gateway:
         if device is None:
             return
 
-        device = _carry_forward(existing, device)
-        self._devices[sub_id] = device
+        device = self._store(device, self._query_stamps.get(sub_id))
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",
             sub_id,
@@ -1154,8 +1212,11 @@ class K2Gateway:
         already_known = device.sub_id in self._devices
         # A detector re-paired into its old slot keeps what was learned about it
         # before — the join frame carries no measurements and no nickname.
-        device = _carry_forward(self._devices.get(device.sub_id), device)
-        self._devices[device.sub_id] = device
+        # Responses to earlier requests are about what was in the slot before
+        stamp = next(self._stamps)
+        self._slot_since[device.sub_id] = stamp
+        self._field_stamps.pop(device.sub_id, None)
+        device = self._store(device, stamp)
         _LOGGER.info(
             "Sub-device joined: sub_id=%d type=%s profile=%s already_known=%s source=PAIRED",
             device.sub_id,
@@ -1245,8 +1306,7 @@ class K2Gateway:
         for sub_id, record in devices.items():
             # A 14-char sync record reports only signal/battery/alarm; without
             # this the periodic re-sync would wipe measurements and nicknames.
-            device = _carry_forward(self._devices.get(sub_id), record)
-            self._devices[sub_id] = device
+            device = self._store(record, self._sync_stamp)
             for cb in self._callbacks:
                 cb(sub_id, device, UpdateSource.POLL)
 

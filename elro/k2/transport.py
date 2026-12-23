@@ -75,6 +75,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self._transport: asyncio.DatagramTransport | None = None
         self._lock = asyncio.Lock()
+        # Calls of acquire that hold or wait for the lock
+        self._acquiring = 0
         self._listeners: dict[str, Listener] = {}
         self._sniffers: list[Listener] = []
         self._refs = 0
@@ -83,6 +85,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
         self._closing = False
         # Set while a closed transport still holds the port
         self._closed: asyncio.Future[None] | None = None
+        # The loop of the socket, weak as the sockets are kept per loop
+        self._loop: weakref.ref[asyncio.AbstractEventLoop] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -92,12 +96,17 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     async def acquire(self) -> None:
         """Take a reference, binding the socket if this is the first one."""
-        async with self._lock:
-            if self._transport is not None:
+        self._acquiring += 1
+        try:
+            async with self._lock:
+                if self._transport is None:
+                    await self._bind()
                 self._refs += 1
-                return
-            await self._bind()
-            self._refs += 1
+        finally:
+            self._acquiring -= 1
+            if not self._acquiring:
+                # A lock that was waited for keeps a reference to the event loop
+                self._lock = asyncio.Lock()
 
     def release(self) -> None:
         """Drop a reference, closing the socket once the last one goes."""
@@ -105,7 +114,11 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._refs > 0 or self._transport is None:
             return
         self._closing = True
-        self._closed = asyncio.get_running_loop().create_future()
+        # The transport keeps its loop alive.  A loop that is not running
+        # closes the socket before anything that is started on it later, and if
+        # it is closed instead, a pending future would keep it alive.
+        loop = self._loop()
+        self._closed = loop.create_future() if loop.is_running() else None
         self._transport.close()
         self._transport = None
         _LOGGER.debug("Shared UDP socket on port %d closed", UDP_PORT)
@@ -121,6 +134,7 @@ class _SharedSocket(asyncio.DatagramProtocol):
             # Shielded: a cancelled reconnect must not cancel the shared future
             await asyncio.shield(self._closed)
         loop = asyncio.get_running_loop()
+        self._loop = weakref.ref(loop)
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
         try:
             if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
@@ -198,14 +212,12 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._closing:
-            # Waiters hold the future themselves. Keeping it, or a lock that has
-            # been waited for, would keep the event loop alive.
+            # Waiters hold the future themselves, keeping it would keep the event
+            # loop alive
             closed, self._closed = self._closed, None
             if closed is not None and not closed.done():
                 # The socket is closed right after this callback returns
                 closed.set_result(None)
-            if not self._lock.locked():
-                self._lock = asyncio.Lock()
             return
         _LOGGER.warning("UDP connection lost: %s", exc)
         self._transport = None
