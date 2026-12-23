@@ -1079,6 +1079,17 @@ class K2Gateway:
         except ValueError:
             return
 
+        # The reply answers the oldest outstanding query, also when it is dropped
+        if sent := self._query_stamps.get(sub_id):
+            self._replied_stamps[sub_id] = sent.popleft()[0]
+        stamp = self._replied_stamps.get(sub_id)
+        if stamp is not None and stamp < self._slot_since.get(sub_id, 0):
+            _LOGGER.debug(
+                "CMD_CODE 66: sub_id=%d was asked before the device took the slot",
+                sub_id,
+            )
+            return
+
         existing = self._devices.get(sub_id)
         if (
             existing is not None
@@ -1098,10 +1109,8 @@ class K2Gateway:
         )
         if device is None:
             return
-        if sent := self._query_stamps.get(sub_id):
-            self._replied_stamps[sub_id] = sent.popleft()[0]
 
-        device = self._store(device, self._replied_stamps.get(sub_id))
+        device = self._store(device, stamp)
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",
             sub_id, device.co2_ppm, device.temperature_c, device.humidity_pct,
