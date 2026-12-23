@@ -462,8 +462,8 @@ class K2Gateway:
             # on msg_ID would ignore a byte-identical retry.  No hub has been
             # seen doing that -- the reference hub answers duplicates in full --
             # but a fresh id costs nothing and does not depend on that holding.
-            # A reply from now on answers the retry
-            self._sync_stamp = next(self._stamps)
+            # The stamp stays that of the first request, its reply may still
+            # come and cannot be told apart from the one to the retry
             self._send(build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, ""))
             _LOGGER.debug(
                 "No status records from %s within %.1f s; re-sent CMD_CODE 54",

@@ -436,21 +436,6 @@ def test_loop_closed_right_after_close_is_not_kept(monkeypatch):
     assert reference() is None
 
 
-async def test_reply_to_the_retry_is_newer_than_a_push_before_it(fast):
-    gateway = make_gateway()
-    gateway._activated = True
-    gateway.sync_device_names = AsyncMock(return_value={})
-    gateway._on_sync_response(frame(55, SMOKE))
-
-    task = asyncio.ensure_future(gateway.sync_devices())
-    await asyncio.sleep(0)
-    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
-    await asyncio.sleep(0.02)
-    gateway._on_sync_response(frame(55, SMOKE))
-
-    assert (await task)[1].alarm_state is AlarmState.CLEAR
-
-
 async def test_broadcast_after_the_collection_is_news(fast):
     gateway = make_gateway()
 
@@ -784,3 +769,20 @@ async def test_older_retransmitted_reply_is_recognised():
     assert not third.done()
     assert gateway.devices[1].alarm_state is AlarmState.ALARM
     third.cancel()
+
+
+async def test_late_reply_after_a_sync_retry_keeps_a_push(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+    await asyncio.sleep(0.02)
+    assert len(gateway._transport.sent) == 2
+    # The reply to the first request, from before the alarm
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].alarm_state is AlarmState.ALARM
