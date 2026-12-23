@@ -467,22 +467,6 @@ async def test_broadcast_after_the_collection_is_news(fast):
     assert (await task)[1].alarm_state is AlarmState.CLEAR
 
 
-async def test_late_reply_of_a_timed_out_query_keeps_a_push(monkeypatch):
-    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
-    gateway = make_gateway()
-    gateway._on_sync_response(frame(55, "0100184057AA55"))
-    assert await gateway.get_sub_device_info(1) is None
-    gateway._on_push_update(frame(19, "00010018", "0801F4"))
-
-    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
-    await asyncio.sleep(0)
-    gateway._on_sub_device_info(
-        frame(66, "00010018", "0457AA0000D2040037080190000000")
-    )
-
-    assert (await query).co2_ppm == 500
-
-
 async def test_short_reply_does_not_make_the_temperature_newer(fast, monkeypatch):
     monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
     old, new = "01021540575452", "01021540575456"
@@ -540,29 +524,6 @@ async def test_older_sync_record_cannot_change_the_type(fast):
     device = (await task)[1]
     assert device.device_type == "013"
     assert device.alarm_state is AlarmState.ALARM
-
-
-async def test_each_late_reply_is_dated_to_its_own_query(monkeypatch):
-    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
-    gateway = make_gateway()
-    gateway._on_sync_response(frame(55, "0100184057AA55"))
-    reply = frame(66, "00010018", "0457AA0000D2040037080190000000")
-    assert await gateway.get_sub_device_info(1) is None
-
-    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
-    second = asyncio.ensure_future(gateway.get_sub_device_info(1))
-    await asyncio.sleep(0)
-    # The late reply of the first query completes the second one
-    gateway._on_sub_device_info(reply)
-    await second
-    gateway._on_push_update(frame(19, "00010018", "0801F4"))
-
-    third = asyncio.ensure_future(gateway.get_sub_device_info(1))
-    await asyncio.sleep(0)
-    # The reply of the second query, sent before the push
-    gateway._on_sub_device_info(reply)
-
-    assert (await third).co2_ppm == 500
 
 
 async def test_name_is_not_given_to_a_same_type_device_that_joined(fast):
@@ -663,21 +624,6 @@ async def test_reply_from_before_a_rejoin_does_not_complete_the_query(monkeypatc
     assert (await query).alarm_state is AlarmState.ALARM
 
 
-async def test_late_reply_keeps_its_stamp_after_more_queries(monkeypatch):
-    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
-    gateway = make_gateway()
-    gateway._on_sync_response(frame(55, SMOKE))
-    assert await gateway.get_sub_device_info(1) is None
-    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
-    assert await gateway.get_sub_device_info(1) is None
-    assert await gateway.get_sub_device_info(1) is None
-
-    # The reply to the first query, sent before the alarm
-    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
-
-    assert gateway.devices[1].alarm_state is AlarmState.ALARM
-
-
 @pytest.mark.parametrize("data_str1", ["00010018", "0001"])
 async def test_measurement_push_does_not_confirm_an_inherited_type(fast, data_str1):
     gateway = make_gateway()
@@ -697,10 +643,12 @@ async def test_measurement_push_does_not_confirm_an_inherited_type(fast, data_st
 
 async def test_lost_reply_about_the_replaced_device_is_skipped(monkeypatch):
     monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_REPLY_WINDOW", 0.01)
     gateway = make_gateway()
     gateway._on_sync_response(frame(55, SMOKE))
     assert await gateway.get_sub_device_info(1) is None
     gateway._on_add_sub_device(frame(62, "0001000401"))
+    await asyncio.sleep(0.02)
 
     monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
     query = asyncio.ensure_future(gateway.get_sub_device_info(1))
@@ -729,3 +677,26 @@ async def test_records_of_a_cancelled_sync_stay_old_for_a_while(fast):
     await asyncio.sleep(0.1)
     gateway._on_sync_response(frame(55, SMOKE))
     assert gateway.devices[1].alarm_state is AlarmState.CLEAR
+
+
+async def test_next_query_waits_for_the_reply_to_the_last_one(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0.02)
+    # Not sent yet, the two replies could not be told apart
+    assert len(gateway._transport.sent) == 1
+
+    # The late reply to the first query, sent before the alarm
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+    await asyncio.sleep(0.01)
+    assert len(gateway._transport.sent) == 2
+
+    gateway._on_sub_device_info(frame(66, "00010013", "045755"))
+    assert (await query).alarm_state is AlarmState.ALARM
