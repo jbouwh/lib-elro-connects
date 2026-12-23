@@ -38,7 +38,7 @@ class AlarmDemo(K1):
                     print(
                         f"{key} ({item.get('name')}): status={item['device_state']} data={item['device_status_data']}"
                     )
-            except Exception as err:  # noqa: BLE001, keep the demo running
+            except Exception as err:  # noqa: BLE001, keep the demo running  # pylint: disable=broad-except
                 print(f"Exception caught {err.args}")
             finally:
                 await asyncio.sleep(INTERVAL)

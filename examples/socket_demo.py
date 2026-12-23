@@ -36,7 +36,7 @@ class SocketDemo(K1):
                     f"{key} ({item.get('name')}): status={item['device_state']} data={item['device_status_data']}"
                 )
                 print(f"> {device_states[key]}")
-        except Exception as err:  # noqa: BLE001, keep the demo running
+        except Exception as err:  # noqa: BLE001, keep the demo running  # pylint: disable=broad-except
             print(f"Exception caught {err.args}")
         await self.async_disconnect()
 
