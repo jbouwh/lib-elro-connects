@@ -118,7 +118,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
         wait for the previous transport to release the port.
         """
         if self._closed is not None:
-            await self._closed
+            # Shielded: a cancelled reconnect must not cancel the shared future
+            await asyncio.shield(self._closed)
             self._closed = None
         loop = asyncio.get_running_loop()
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)

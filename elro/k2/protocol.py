@@ -54,12 +54,14 @@ def decrypt_message(packet: bytes) -> tuple[str, dict[str, Any] | None]:
     key = packet[0] ^ XOR_CONST
     plain = bytes(b ^ key for b in packet[1:])
     text = plain.decode("utf-8", errors="replace").rstrip("\x00")
+    # raw_decode does not skip leading whitespace itself
+    start = len(text) - len(text.lstrip(" \t\n\r"))
     try:
         # Ignores trailing noise, and braces inside strings do not end the object
-        obj, end = json.JSONDecoder().raw_decode(text)
+        obj, end = json.JSONDecoder().raw_decode(text, start)
     except json.JSONDecodeError:
         return text, None
-    return text[:end], obj if isinstance(obj, dict) else None
+    return text[start:end], obj if isinstance(obj, dict) else None
 
 
 def _compact(obj: dict[str, Any]) -> str:

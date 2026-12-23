@@ -448,9 +448,11 @@ class K2Gateway:
                 return_exceptions=True,
             )
 
+        device_types = {sid: self._devices[sid].device_type for sid in device_ids}
         names = await self.sync_device_names()
         for sid, name in names.items():
-            if sid in device_ids:
+            # A slot can be reused by another kind of device in the meantime
+            if sid in device_ids and self._devices[sid].device_type == device_types[sid]:
                 self._devices[sid] = dataclasses.replace(self._devices[sid], nickname=name)
 
         return {sid: self._devices[sid] for sid in device_ids}
@@ -516,6 +518,10 @@ class K2Gateway:
         result = dict(self._name_buffer)
         if complete:
             _LOGGER.debug("Name sync complete: %d nickname(s) found", len(result))
+            # A name that is not reported anymore was removed
+            for sid, device in self._devices.items():
+                if sid not in result and device.nickname is not None:
+                    self._devices[sid] = dataclasses.replace(device, nickname=None)
         elif result:
             # Partial results are indistinguishable from "the hub has no names
             # set" to the caller, so say so loudly rather than at debug level.
@@ -752,10 +758,13 @@ class K2Gateway:
         future = self._expect_new_device()
         try:
             if not await self.start_pairing():
-                return None
+                # The device may have joined while the ACK got lost
+                return future.result() if future.done() else None
             return await self._await_new_device(future, timeout)
         except asyncio.CancelledError:
-            self.cancel_pairing()
+            # A later round owns the join window now
+            if self._pending_new_device is future:
+                self.cancel_pairing()
             raise
         finally:
             self._forget_new_device(future)

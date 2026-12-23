@@ -180,3 +180,75 @@ async def test_cancelled_connect_releases_the_socket(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert closed == [True]
+
+
+async def test_cancelled_reconnect_does_not_block_the_port(monkeypatch):
+    monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
+    shared = transport_mod._SharedSocket()
+    await shared.acquire()
+    shared.release()
+    task = asyncio.ensure_future(shared.acquire())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await shared.acquire()
+    shared.release()
+
+
+def _named_gateway():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    gateway._devices[1] = dataclasses.replace(gateway._devices[1], nickname="Old")
+    return gateway
+
+
+@pytest.mark.parametrize(("complete", "nickname"), [(True, None), (False, "Old")])
+async def test_removed_name_is_cleared_after_a_complete_batch(complete, nickname):
+    gateway = _named_gateway()
+    gateway._collect_names = AsyncMock(return_value=complete)
+    assert await gateway.sync_device_names() == {}
+    assert gateway.devices[1].nickname == nickname
+
+
+async def test_name_is_not_given_to_a_device_that_took_the_slot(fast):
+    gateway = make_gateway()
+
+    async def names():
+        gateway._on_sync_response(frame(55, "0100044057AA55"))
+        return {1: "Kitchen"}
+
+    gateway.sync_device_names = names
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].nickname is None
+
+
+async def test_joined_device_is_returned_when_the_ack_is_lost(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_ACK_TIMEOUT", 0.05)
+    gateway = make_gateway()
+    task = asyncio.ensure_future(gateway.pair_new_device(timeout=1))
+    await asyncio.sleep(0)
+    gateway._on_add_sub_device(frame(62, "0004001301"))
+    assert (await task).device.sub_id == 4
+
+
+async def test_cancelling_a_superseded_round_keeps_the_window_open():
+    gateway = make_gateway()
+    first = asyncio.ensure_future(gateway.pair_new_device())
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(gateway.pair_new_device())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert 7 not in [f["msg"]["CMD_CODE"] for f in gateway._transport.sent]
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+
+
+def test_leading_whitespace_before_a_frame_is_accepted():
+    assert decrypt_message(encrypt_message(' \r\n{"action":"x"}'))[1] == {"action": "x"}
