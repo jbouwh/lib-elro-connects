@@ -25,7 +25,6 @@ un-armed -- so these tests fail against a fire-and-forget activate().
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -45,7 +44,7 @@ SYNC_DATA_STR1 = "0100134057AA55020013305FAA34"
 
 
 @pytest.fixture(autouse=True)
-def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Scale the collect windows down so the suite stays fast.
 
     Every window still comfortably exceeds HUB_LATENCY, so the race these tests
@@ -54,7 +53,6 @@ def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(gateway_mod, "_ACTIVATION_TIMEOUT", 0.2)
     monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.2)
     monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.05)
-    return
 
 
 class _FakeHub:

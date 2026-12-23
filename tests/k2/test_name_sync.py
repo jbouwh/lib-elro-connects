@@ -20,7 +20,6 @@ which grows with device count.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
 import logging
 from typing import Any
 
@@ -39,11 +38,10 @@ FRAME_INTERVAL = 0.02
 
 
 @pytest.fixture(autouse=True)
-def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Scale the windows down, preserving idle >> frame interval."""
     monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.1)
     monkeypatch.setattr(gateway_mod, "_NAME_MAX_SECONDS", 1.0)
-    return
 
 
 def _name_record(sub_id: int, name: str) -> str:
