@@ -38,7 +38,6 @@ carries signal + battery, not measurement values.
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import dataclasses
 import itertools
@@ -165,8 +164,8 @@ _GATEWAY_INFO_TIMEOUT: float = 3.0
 # unreachable in normal operation; it exists to bound the pathological case, not
 # to be waited on.
 _SUB_INFO_TIMEOUT: float = 2.0
-# How long after a query a reply can still be taken for its answer.  Later
-# replies belong to newer queries, so a lost reply must not stay outstanding.
+# How long a reply to a query can still be expected.  Until then the next query
+# for the same slot is held back, after that the reply is considered lost.
 _SUB_INFO_REPLY_WINDOW: float = 5.0
 # How long to listen after a command before deciding nothing is coming and
 # re-sending it.  The vendor waits 1.0 s (UdpControlProxy.onResendMessage); the
@@ -228,12 +227,9 @@ class K2Gateway:
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
         # The hub numbers its own frames, so a reply cannot be matched to its
-        # query.  The hub answers in order: a reply is dated to the oldest query
-        # that can still be answered.  Per query its stamp, send time and the
-        # type of the device that was asked about.
-        self._query_stamps: dict[
-            int, collections.deque[tuple[int, float, str | None]]
-        ] = {}
+        # query.  A slot has one open query at a time instead: its stamp, when it
+        # is given up, and a future that completes when it is answered.
+        self._open_queries: dict[int, tuple[int, float, asyncio.Future[None]]] = {}
         self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
@@ -684,6 +680,9 @@ class K2Gateway:
         The ``existing`` device from the cache is passed to the parser so that
         ``raw_type`` and ``profile`` are inherited rather than re-derived, and
         any fields absent from the CMD_CODE 66 response are preserved.
+
+        When the previous query for this slot got no reply yet, this one is only
+        sent after that reply arrived or can no longer be expected.
         """
         # One query per slot at a time, the responses cannot be told apart
         async with self._sub_info_locks.setdefault(sub_id, asyncio.Lock()):
@@ -691,14 +690,17 @@ class K2Gateway:
 
     async def _get_sub_device_info(self, sub_id: int) -> SubDevice | None:
         loop = asyncio.get_running_loop()
+        if open_query := self._open_queries.get(sub_id):
+            # Its reply may still come, and would pass for the one to this query
+            _, given_up_at, answered = open_query
+            if (left := given_up_at - loop.time()) > 0:
+                await asyncio.wait([answered], timeout=left)
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
-        sent = self._query_stamps.setdefault(sub_id, collections.deque())
-        while sent and loop.time() - sent[0][1] > _SUB_INFO_REPLY_WINDOW:
-            sent.popleft()
-        existing = self._devices.get(sub_id)
-        sent.append(
-            (next(self._stamps), loop.time(), existing and existing.device_type)
+        self._open_queries[sub_id] = (
+            next(self._stamps),
+            loop.time() + _SUB_INFO_REPLY_WINDOW,
+            loop.create_future(),
         )
         sub_id_hex = f"{sub_id:04X}"
         self._send(build_app_send(self._device_name, self._next_msg_id(), 16, sub_id_hex, "", ""))
@@ -1078,25 +1080,16 @@ class K2Gateway:
         for cb in self._callbacks:
             cb(sub_id, device, UpdateSource.PUSH)
 
-    def _answered_stamp(self, sub_id: int, wire_type: str | None) -> int | None:
-        """Return the stamp of the query a reply about ``wire_type`` answers.
+    def _answered_stamp(self, sub_id: int) -> int | None:
+        """Return the stamp of the query that a reply answers.
 
-        That is the oldest outstanding query about such a device, or else the
-        oldest one.  The hub answers in order, so queries before it got lost.
-        A reply without outstanding query belongs to the last answered one.
+        A reply without open query belongs to the last answered one.
         """
-        if sent := self._query_stamps.get(sub_id):
-            index = next(
-                (
-                    index
-                    for index, (_, _, queried) in enumerate(sent)
-                    if queried in (None, wire_type)
-                ),
-                0,
-            )
-            for _ in range(index):
-                sent.popleft()
-            self._replied_stamps[sub_id] = sent.popleft()[0]
+        if open_query := self._open_queries.pop(sub_id, None):
+            stamp, _, answered = open_query
+            self._replied_stamps[sub_id] = stamp
+            if not answered.done():
+                answered.set_result(None)
         return self._replied_stamps.get(sub_id)
 
     def _on_sub_device_info(self, obj: dict[str, Any]) -> None:
@@ -1125,7 +1118,7 @@ class K2Gateway:
 
         wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
         # Taken before the reply can be dropped, it answers a query either way
-        stamp = self._answered_stamp(sub_id, wire_type)
+        stamp = self._answered_stamp(sub_id)
         if stamp is not None and stamp < self._slot_since.get(sub_id, 0):
             _LOGGER.debug(
                 "CMD_CODE 66: sub_id=%d was asked before the device took the slot",
