@@ -222,7 +222,10 @@ class K2Gateway:
         # Since when a slot holds the device that is in it now
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
+        # The hub numbers its own frames, so a reply cannot be matched to its
+        # query: the send time of the oldest query a reply can belong to
         self._query_stamps: dict[int, int] = {}
+        self._unanswered: set[int] = set()
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
         # Command ACK state: one future per awaited CMD_CODE, resolved by CMD_CODE 11
@@ -392,7 +395,6 @@ class K2Gateway:
         one command at a time.
         """
         async with self._sync_lock:
-            self._sync_stamp = next(self._stamps)
             try:
                 return await self._sync_devices()
             finally:
@@ -400,6 +402,7 @@ class K2Gateway:
 
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
+        self._sync_stamp = next(self._stamps)
 
         crc = "00020000"
         tz = timezone_offset_code()
@@ -430,6 +433,8 @@ class K2Gateway:
             # on msg_ID would ignore a byte-identical retry.  No hub has been
             # seen doing that -- the reference hub answers duplicates in full --
             # but a fresh id costs nothing and does not depend on that holding.
+            # A reply from now on answers the retry
+            self._sync_stamp = next(self._stamps)
             self._send(build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, ""))
             _LOGGER.debug(
                 "No status records from %s within %.1f s; re-sent CMD_CODE 54",
@@ -448,6 +453,8 @@ class K2Gateway:
         # The buffer only tells which devices the hub reported.  Their state is
         # read from the cache, which may have received newer pushes meanwhile.
         device_ids = list(self._sync_buffer)
+        # Records that show up from here on are broadcasts, which are news
+        self._sync_stamp = None
         _LOGGER.debug("Sync complete (source=POLL): %d devices", len(device_ids))
 
         # The universal 14-char sync records only carry signal + battery for
@@ -667,7 +674,12 @@ class K2Gateway:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
-        self._query_stamps[sub_id] = next(self._stamps)
+        # After an unanswered query the next reply can still be the one to it
+        if sub_id not in self._unanswered or self._query_stamps[
+            sub_id
+        ] < self._slot_since.get(sub_id, 0):
+            self._query_stamps[sub_id] = next(self._stamps)
+        self._unanswered.add(sub_id)
         sub_id_hex = f"{sub_id:04X}"
         self._send(build_app_send(self._device_name, self._next_msg_id(), 16, sub_id_hex, "", ""))
         _LOGGER.debug("Sent CMD_CODE 16 sub-device info request for sub_id=%d", sub_id)
@@ -1058,9 +1070,18 @@ class K2Gateway:
             return
 
         existing = self._devices.get(sub_id)
-        device = parse_sub_device_info_response(obj, existing)
+        # Readings the response does not hold are left unset, _store keeps the
+        # cached ones without dating them as new
+        device = parse_sub_device_info_response(
+            obj,
+            existing
+            and dataclasses.replace(
+                existing, co2_ppm=None, temperature_c=None, humidity_pct=None
+            ),
+        )
         if device is None:
             return
+        self._unanswered.discard(sub_id)
 
         device = self._store(device, self._query_stamps.get(sub_id))
         _LOGGER.debug(
