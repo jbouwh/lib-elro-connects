@@ -38,7 +38,6 @@ carries signal + battery, not measurement values.
 from __future__ import annotations
 
 import asyncio
-import collections
 from collections.abc import Callable
 import contextlib
 import dataclasses
@@ -157,8 +156,8 @@ _GATEWAY_INFO_TIMEOUT: float = 3.0
 # unreachable in normal operation; it exists to bound the pathological case, not
 # to be waited on.
 _SUB_INFO_TIMEOUT: float = 2.0
-# How long after a query a reply can still be taken for its answer.  Later
-# replies belong to newer queries, so a lost reply must not stay outstanding.
+# How long a reply to a query can still be expected.  Until then the next query
+# for the same slot is held back, after that the reply is considered lost.
 _SUB_INFO_REPLY_WINDOW: float = 5.0
 # How long to listen after a command before deciding nothing is coming and
 # re-sending it.  The vendor waits 1.0 s (UdpControlProxy.onResendMessage); the
@@ -221,9 +220,9 @@ class K2Gateway:
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
         # The hub numbers its own frames, so a reply cannot be matched to its
-        # query.  The hub answers in order: a reply is dated to the oldest query
-        # that can still be answered.  Per query its stamp and send time.
-        self._query_stamps: dict[int, collections.deque[tuple[int, float]]] = {}
+        # query.  A slot has one open query at a time instead: its stamp, when it
+        # is given up, and a future that completes when it is answered.
+        self._open_queries: dict[int, tuple[int, float, asyncio.Future[None]]] = {}
         self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
@@ -416,7 +415,18 @@ class K2Gateway:
             try:
                 return await self._sync_devices()
             finally:
-                self._sync_stamp = None
+                if self._sync_stamp is not None:
+                    # Left early: the records can still arrive, and stay as old
+                    # as their request
+                    asyncio.get_running_loop().call_later(
+                        _SYNC_COLLECT_SECONDS, self._end_collection, self._sync_stamp
+                    )
+
+    def _end_collection(self, stamp: int) -> None:
+        """Stop dating status records to an abandoned request."""
+        # A newer sync has a stamp of its own
+        if self._sync_stamp == stamp:
+            self._sync_stamp = None
 
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
@@ -709,6 +719,9 @@ class K2Gateway:
         The ``existing`` device from the cache is passed to the parser so that
         ``raw_type`` and ``profile`` are inherited rather than re-derived, and
         any fields absent from the CMD_CODE 66 response are preserved.
+
+        When the previous query for this slot got no reply yet, this one is only
+        sent after that reply arrived or can no longer be expected.
         """
         # One query per slot at a time, the responses cannot be told apart
         async with self._sub_info_locks.setdefault(sub_id, asyncio.Lock()):
@@ -716,12 +729,18 @@ class K2Gateway:
 
     async def _get_sub_device_info(self, sub_id: int) -> SubDevice | None:
         loop = asyncio.get_running_loop()
+        if open_query := self._open_queries.get(sub_id):
+            # Its reply may still come, and would pass for the one to this query
+            _, given_up_at, answered = open_query
+            if (left := given_up_at - loop.time()) > 0:
+                await asyncio.wait([answered], timeout=left)
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
-        sent = self._query_stamps.setdefault(sub_id, collections.deque(maxlen=2))
-        while sent and loop.time() - sent[0][1] > _SUB_INFO_REPLY_WINDOW:
-            sent.popleft()
-        sent.append((next(self._stamps), loop.time()))
+        self._open_queries[sub_id] = (
+            next(self._stamps),
+            loop.time() + _SUB_INFO_REPLY_WINDOW,
+            loop.create_future(),
+        )
         sub_id_hex = f"{sub_id:04X}"
         self._send(
             build_app_send(
@@ -1108,6 +1127,13 @@ class K2Gateway:
             )
             return
 
+        wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
+        if wire_type not in (None, existing.device_type):
+            _LOGGER.debug(
+                "CMD_CODE 19 CO2/TH: sub_id=%d is about another device", sub_id
+            )
+            return
+
         field, value = result
         if field == "co2_ppm":
             device = dataclasses.replace(existing, co2_ppm=int(value))
@@ -1117,7 +1143,8 @@ class K2Gateway:
             device = dataclasses.replace(existing, humidity_pct=float(value))
         else:
             return
-        device = self._store(device, carried={"device_type", field})
+        carried = {field, "device_type"} if wire_type else {field}
+        device = self._store(device, carried=carried)
         _LOGGER.info(
             "Push update (CO2/TH) received: sub_id=%d %s=%s source=PUSH",
             sub_id,
@@ -1126,6 +1153,18 @@ class K2Gateway:
         )
         for cb in self._callbacks:
             cb(sub_id, device, UpdateSource.PUSH)
+
+    def _answered_stamp(self, sub_id: int) -> int | None:
+        """Return the stamp of the query that a reply answers.
+
+        A reply without open query belongs to the last answered one.
+        """
+        if open_query := self._open_queries.pop(sub_id, None):
+            stamp, _, answered = open_query
+            self._replied_stamps[sub_id] = stamp
+            if not answered.done():
+                answered.set_result(None)
+        return self._replied_stamps.get(sub_id)
 
     def _on_sub_device_info(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 66 sub-device info response.
@@ -1151,12 +1190,18 @@ class K2Gateway:
         except ValueError:
             return
 
+        wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
+        # Taken before the reply can be dropped, it answers a query either way
+        stamp = self._answered_stamp(sub_id)
+        if stamp is not None and stamp < self._slot_since.get(sub_id, 0):
+            _LOGGER.debug(
+                "CMD_CODE 66: sub_id=%d was asked before the device took the slot",
+                sub_id,
+            )
+            return
+
         existing = self._devices.get(sub_id)
-        if (
-            existing is not None
-            and len(data_str1) >= 8
-            and normalize_type(data_str1[4:8]) != existing.device_type
-        ):
+        if existing is not None and wire_type not in (None, existing.device_type):
             _LOGGER.debug("CMD_CODE 66: sub_id=%d is about another device", sub_id)
             return
         # Readings the response does not hold are left unset, _store keeps the
@@ -1170,10 +1215,12 @@ class K2Gateway:
         )
         if device is None:
             return
-        if sent := self._query_stamps.get(sub_id):
-            self._replied_stamps[sub_id] = sent.popleft()[0]
 
-        device = self._store(device, self._replied_stamps.get(sub_id))
+        carried = None
+        if wire_type is None:
+            # An inherited type does not confirm what is in the slot
+            carried = {f.name for f in dataclasses.fields(device)} - {"device_type"}
+        device = self._store(device, stamp, carried)
         _LOGGER.debug(
             "Sub-device info received: sub_id=%d co2=%s temp=%s humidity=%s",
             sub_id,
