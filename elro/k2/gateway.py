@@ -219,10 +219,18 @@ class K2Gateway:
         # Since when a slot holds the device that is in it now
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
+        # Until when records of an abandoned sync can still arrive
+        self._abandoned_until: float = 0.0
         # The hub numbers its own frames, so a reply cannot be matched to its
         # query.  A slot has one open query at a time instead: its stamp, when it
-        # is given up, and a future that completes when it is answered.
-        self._open_queries: dict[int, tuple[int, float, asyncio.Future[None]]] = {}
+        # is given up, a future that completes when it is answered and the type
+        # of the device that was asked about.
+        self._open_queries: dict[
+            int, tuple[int, float, asyncio.Future[None], str | None]
+        ] = {}
+        # Recent replies per slot with the time they are forgotten, to recognise
+        # retransmissions
+        self._recent_replies: dict[int, dict[tuple[Any, ...], float]] = {}
         self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
@@ -412,13 +420,18 @@ class K2Gateway:
         one command at a time.
         """
         async with self._sync_lock:
+            loop = asyncio.get_running_loop()
+            # Records of an abandoned request would pass for those of this one
+            if (left := self._abandoned_until - loop.time()) > 0:
+                await asyncio.sleep(left)
             try:
                 return await self._sync_devices()
             finally:
                 if self._sync_stamp is not None:
                     # Left early: the records can still arrive, and stay as old
                     # as their request
-                    asyncio.get_running_loop().call_later(
+                    self._abandoned_until = loop.time() + _SYNC_COLLECT_SECONDS
+                    loop.call_later(
                         _SYNC_COLLECT_SECONDS, self._end_collection, self._sync_stamp
                     )
 
@@ -464,8 +477,8 @@ class K2Gateway:
             # on msg_ID would ignore a byte-identical retry.  No hub has been
             # seen doing that -- the reference hub answers duplicates in full --
             # but a fresh id costs nothing and does not depend on that holding.
-            # A reply from now on answers the retry
-            self._sync_stamp = next(self._stamps)
+            # The stamp stays that of the first request, its reply may still
+            # come and cannot be told apart from the one to the retry
             self._send(
                 build_app_send(self._device_name, self._next_msg_id(), 54, crc, tz, "")
             )
@@ -731,15 +744,17 @@ class K2Gateway:
         loop = asyncio.get_running_loop()
         if open_query := self._open_queries.get(sub_id):
             # Its reply may still come, and would pass for the one to this query
-            _, given_up_at, answered = open_query
+            _, given_up_at, answered, _ = open_query
             if (left := given_up_at - loop.time()) > 0:
                 await asyncio.wait([answered], timeout=left)
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
+        existing = self._devices.get(sub_id)
         self._open_queries[sub_id] = (
             next(self._stamps),
             loop.time() + _SUB_INFO_REPLY_WINDOW,
             loop.create_future(),
+            existing and existing.device_type,
         )
         sub_id_hex = f"{sub_id:04X}"
         self._send(
@@ -1154,17 +1169,43 @@ class K2Gateway:
         for cb in self._callbacks:
             cb(sub_id, device, UpdateSource.PUSH)
 
-    def _answered_stamp(self, sub_id: int) -> int | None:
-        """Return the stamp of the query that a reply answers.
+    def _answered_stamp(self, sub_id: int, wire_type: str | None) -> int | None:
+        """Return the stamp of the query that a reply about ``wire_type`` answers.
 
-        A reply without open query belongs to the last answered one.
+        A reply about another type than was asked about is not the answer, so
+        the query stays open; the reply is dated to it all the same.  A reply
+        without open query belongs to the last answered one.
         """
-        if open_query := self._open_queries.pop(sub_id, None):
-            stamp, _, answered = open_query
+        if open_query := self._open_queries.get(sub_id):
+            stamp, _, answered, queried = open_query
+            if queried and wire_type and wire_type != queried:
+                return stamp
+            del self._open_queries[sub_id]
             self._replied_stamps[sub_id] = stamp
             if not answered.done():
                 answered.set_result(None)
         return self._replied_stamps.get(sub_id)
+
+    def _is_retransmission(self, sub_id: int, msg: dict[str, Any]) -> bool:
+        """Return whether the hub sent this reply before, and remember it.
+
+        The hub repeats a frame with its own message number when it missed the
+        acknowledgement.  Frames without a number cannot be recognised.
+        """
+        if (msg_id := msg.get("msg_ID")) is None:
+            return False
+        keys = ("data_str1", "data_str2", "rev_str1", "rev_str2")
+        frame = (msg_id, *(msg.get(key) for key in keys))
+        now = time.monotonic()
+        recent = {
+            known: until
+            for known, until in self._recent_replies.get(sub_id, {}).items()
+            if now < until
+        }
+        repeated = frame in recent
+        recent[frame] = now + _SUB_INFO_REPLY_WINDOW
+        self._recent_replies[sub_id] = recent
+        return repeated
 
     def _on_sub_device_info(self, obj: dict[str, Any]) -> None:
         """Handle a CMD_CODE 66 sub-device info response.
@@ -1190,9 +1231,12 @@ class K2Gateway:
         except ValueError:
             return
 
+        if self._is_retransmission(sub_id, msg):
+            return
+
         wire_type = normalize_type(data_str1[4:8]) if len(data_str1) >= 8 else None
         # Taken before the reply can be dropped, it answers a query either way
-        stamp = self._answered_stamp(sub_id)
+        stamp = self._answered_stamp(sub_id, wire_type)
         if stamp is not None and stamp < self._slot_since.get(sub_id, 0):
             _LOGGER.debug(
                 "CMD_CODE 66: sub_id=%d was asked before the device took the slot",
