@@ -5,21 +5,20 @@
 import asyncio
 import json
 import socket
-from threading import local
-
 from unittest.mock import MagicMock, patch
+
 import pytest
 import pytest_asyncio
 
 from elro.api import K1
 from elro.command import (
+    GET_ALL_EQUIPMENT_STATUS,
+    GET_DEVICE_NAMES,
     GET_SCENES,
     SET_DEVICE_NAME,
-    SYN_DEVICE_STATUS,
-    GET_DEVICE_NAMES,
-    GET_ALL_EQUIPMENT_STATUS,
-    TEST_ALARM,
     SILENCE_ALARM,
+    SYN_DEVICE_STATUS,
+    TEST_ALARM,
 )
 
 MOCK_AUTH_RESPONSE = b"NAME:ST_1234567890ab\nBIND:0000beef012345678deadbeef0123456\nKEY:deadbeef012345678deadbeef0123456\n"
@@ -143,9 +142,11 @@ async def test_succesful_initialization_and_disconnect(mock_k1_connector_no_key)
 async def test_invalid_response(mock_k1_connector):
     """Test timeout on connection."""
 
-    with pytest.raises(K1.K1ConnectionError):
-        with patch("tests.test_api.MOCK_AUTH_RESPONSE", b"Invalid_data\n"):
-            await mock_k1_connector.async_connect()
+    with (
+        pytest.raises(K1.K1ConnectionError),
+        patch("tests.test_api.MOCK_AUTH_RESPONSE", b"Invalid_data\n"),
+    ):
+        await mock_k1_connector.async_connect()
 
     # Start command without valid connection
     with pytest.raises(K1.K1ConnectionError):
@@ -286,7 +287,7 @@ async def test_get_device_names(mock_k1_connector):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "id,name,device_name_hex",
+    ("id", "name", "device_name_hex"),
     [
         (1, "Barn", "40404040404040404040404261726e24CEE0"),
         (2, "Kitchen", "40404040404040404b69746368656e24126C"),
@@ -316,7 +317,7 @@ async def test_set_device_name(mock_k1_connector, id, name, device_name_hex):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "id,mode,response",
+    ("id", "mode", "response"),
     [
         (
             1,

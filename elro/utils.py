@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
-import collections
 from typing import Any
 
 from elro.device import (
     ATTR_DEVICE_STATE,
     ATTR_HUMIDITY,
     ATTR_TEMPERATURE,
+    DEVICE_STATE,
     DEVICE_VALUE,
     STATE_NORMAL,
     STATE_OFFLINE,
     DeviceType,
-    DEVICE_STATE,
 )
 
+_LOGGER = logging.getLogger(__name__)
 
 # From the ByteUtil class, needed by CRC_maker
 AUCHCRCHI = (
@@ -58,21 +59,17 @@ def decode_name(name_hex: str) -> str:
 
 def get_string_from_ascii(input_string):
     """
-    This function is reversed engineered and translated to python
-    based on the CoderUtils class in the ELRO Android app
+    Decode a device name of 32 hex characters.
+
+    Reverse engineered from the CoderUtils class in the ELRO Android app.
 
     :param input: A hex string
     :return: A string
     """
-    try:
-        if len(input_string) != 32:
-            raise ValueError("input {} has not the required length of 32.")
+    if len(input_string) != 32:
+        raise ValueError(f"input {input_string} has not the required length of 32.")
 
-        name = decode_name(input_string)
-    except ValueError as error:
-        raise error
-
-    return name
+    return decode_name(input_string)
 
 
 def get_ascii(input_string: str) -> str | None:
@@ -91,7 +88,7 @@ def get_ascii(input_string: str) -> str | None:
     countf = 15 - len(input_string.encode("GBK"))
 
     if countf < 0:
-        logging.error("Input is to long '%s'", input_string)
+        _LOGGER.error("Input is to long '%s'", input_string)
         return None
 
     str_whitespace = ""
@@ -137,8 +134,9 @@ def get_ascii(input_string: str) -> str | None:
 
 def crc_maker(msg):
     """
-    This function is reversed engineered and translated to python
-    based on the ByteUtil class in the ELRO Android app
+    Create a CRC string.
+
+    Reverse engineered from the ByteUtil class in the ELRO Android app.
 
     :param input: The string to create a CRC for
     :return: A CRC string
@@ -177,8 +175,9 @@ def crc_maker(msg):
 
 def crc_maker_char(msg):
     """
-    This function is reversed engineered and translated to python
-    based on the ByteUtil class in the ELRO Android app
+    Create a CRC string.
+
+    Reverse engineered from the ByteUtil class in the ELRO Android app.
 
     :param input: The string to create a CRC for
     :return: A CRC string
@@ -225,9 +224,11 @@ def crc_maker_char(msg):
 
 def get_eq_crc(devices):
     """
-    Builds a CRC string based on device id and device status. This function is reverse engineered
-    and translated to python. It is based on the CoderUtils class in the elro app :param devices:.
-    A dictionary of devices statuses, where the id of the device is the index of the dict
+    Build a CRC string based on device ids and device statuses.
+
+    Reverse engineered from the CoderUtils class in the ELRO Android app.
+
+    :param devices: Device statuses, keyed by device id.
     """
     sorted_devices = collections.OrderedDict(sorted(devices.items()))
     list_length = int(list(sorted_devices.keys())[-1])
@@ -240,7 +241,7 @@ def get_eq_crc(devices):
             status_crc += "0000"
 
     num = ""
-    list_length_for_hex = hex((list_length * 2 + 2))[2:]
+    list_length_for_hex = hex(list_length * 2 + 2)[2:]
     if len(list_length_for_hex) < 4:
         i = 4 - len(list_length_for_hex)
         num = list_length_for_hex.rjust(i + len(list_length_for_hex), "0")
@@ -254,11 +255,11 @@ def update_state_data(
     data: dict[int, dict[str, Any]] | None,
     data_update: dict[int, dict[str, Any]] | None,
 ) -> None:
-    "Update the state."
+    """Update the state."""
     if data_update is None or data is None:
         return
-    for key in data_update.keys():
-        if not key in data:
+    for key in data_update:
+        if key not in data:
             data[key] = data_update[key]
         else:
             data[key].update(data_update[key])
@@ -349,13 +350,7 @@ def get_device_states(content: list) -> dict[str, Any]:
 
 def get_default(content: list) -> dict:
     """Return content from ascii."""
-    index = 0
-    return_dict = {}
-    for line in content:
-        return_dict[index] = line
-        index += 1
-
-    return return_dict
+    return dict(enumerate(content))
 
 
 def validate_json(raw_data: bytes) -> dict:

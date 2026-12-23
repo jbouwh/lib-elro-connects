@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -39,11 +38,10 @@ FRAME_INTERVAL = 0.02
 
 
 @pytest.fixture(autouse=True)
-def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Scale the windows down, preserving idle >> frame interval."""
     monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.1)
     monkeypatch.setattr(gateway_mod, "_NAME_MAX_SECONDS", 1.0)
-    yield
 
 
 def _name_record(sub_id: int, name: str) -> str:
@@ -133,12 +131,19 @@ def _make(
 
 # Willy's hub from issue #1: eight devices, sub_ids sparse up to 12.
 EIGHT_DEVICES = {
-    1: "Hallway", 2: "Kitchen", 3: "Living room", 5: "Bedroom",
-    7: "Attic", 9: "Garage", 11: "Shed", 12: "Cellar",
+    1: "Hallway",
+    2: "Kitchen",
+    3: "Living room",
+    5: "Bedroom",
+    7: "Attic",
+    9: "Garage",
+    11: "Shed",
+    12: "Cellar",
 }
 
 
 # -- the regression ------------------------------------------------------------
+
 
 async def test_slow_hub_yields_every_name() -> None:
     """The batch outlasts any single fixed window, and no name is lost."""
@@ -166,7 +171,10 @@ async def test_the_tail_of_a_long_batch_survives() -> None:
 
 # -- the completion signals ----------------------------------------------------
 
-async def test_a_silent_tail_returns_what_arrived(caplog: pytest.LogCaptureFixture) -> None:
+
+async def test_a_silent_tail_returns_what_arrived(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Partial results are returned, and said out loud.
 
     Without the warning a truncated batch is indistinguishable to the caller
@@ -186,7 +194,10 @@ async def test_a_silent_tail_returns_what_arrived(caplog: pytest.LogCaptureFixtu
 
 # -- observability -------------------------------------------------------------
 
-async def test_an_oversized_name_record_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+
+async def test_an_oversized_name_record_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A record the decoder rejects must name itself in the log, with its hex.
 
     The vendor encoder (CoderUtils.getAscii) only produces a 36-char record when
@@ -217,7 +228,9 @@ async def test_an_oversized_name_record_is_reported(caplog: pytest.LogCaptureFix
     )
 
 
-async def test_a_device_with_no_name_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_device_with_no_name_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A sub-device the owner never renamed is normal, not an anomaly.
 
     The hub returns a full-size record whose name field is all padding.  That
@@ -230,7 +243,11 @@ async def test_a_device_with_no_name_does_not_warn(caplog: pytest.LogCaptureFixt
             {
                 "action": "NODE_SEND",
                 "devID": DEVICE,
-                "msg": {"CMD_CODE": 17, "data_str1": "", "data_str2": _name_record(1, "")},
+                "msg": {
+                    "CMD_CODE": 17,
+                    "data_str1": "",
+                    "data_str2": _name_record(1, ""),
+                },
             },
             IP,
         )
@@ -264,6 +281,7 @@ async def test_a_hub_with_no_names_returns_empty() -> None:
 
 
 # -- the retry -----------------------------------------------------------------
+
 
 class _FlakyHub(_NamingHub):
     """Answers the first CMD_CODE 24 badly and the second one properly.

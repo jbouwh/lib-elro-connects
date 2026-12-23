@@ -1,15 +1,12 @@
 """Command constants and classes."""
 
 from __future__ import annotations
-from enum import Enum
-from typing import TypedDict, Callable
 
-from elro.utils import (
-    get_default,
-    get_device_names,
-    set_device_name,
-    get_device_states,
-)
+from collections.abc import Callable
+from enum import Enum
+from typing import TypedDict
+
+from elro.utils import get_default, get_device_names, get_device_states, set_device_name
 
 COUNT = "count"
 ACK_APP = "APP_answer_OK"
@@ -21,9 +18,7 @@ CMD_CONNECT = "IOT_KEY?"
 
 
 class Command(Enum):
-    """
-    ELRO Connects send commands copied from decompiled android app
-    """
+    """ELRO Connects send commands copied from decompiled android app."""
 
     SWITCH_TIMER = -34
     DELETE_EQUIPMENT_DETAIL = -4
@@ -63,7 +58,7 @@ class Command(Enum):
     SCENE_STATUS_UPDATE = 26
     DEVICE_NAME_REPLY = 17
 
-    SENCE_GROUP_DETAIL = 26
+    SENCE_GROUP_DETAIL = 26  # noqa: PIE796, alias in the Android app
     SCENE_TYPE = 27
     SENCE_GROUP = 28
 

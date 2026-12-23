@@ -29,22 +29,27 @@ class K1Hub(ElroHub):
         self._devices: dict[int, DeviceData] = {}
 
     async def connect(self) -> None:
+        """Connect to the hub."""
         await self.api.async_connect()
 
     async def disconnect(self) -> None:
+        """Disconnect from the hub."""
         await self.api.async_disconnect()
 
     async def get_devices(self) -> dict[int, DeviceData]:
+        """Return the devices by device id."""
         devices = await self.api.async_process_command(GET_ALL_EQUIPMENT_STATUS) or {}
         names = await self.api.async_process_command(GET_DEVICE_NAMES)
         # Devices without a status, like unsupported types, are not reported
         update_state_data(
-            devices, {key: value for key, value in (names or {}).items() if key in devices}
+            devices,
+            {key: value for key, value in (names or {}).items() if key in devices},
         )
         self._devices = devices
         return devices
 
     async def test_alarm(self, device_id: int) -> None:
+        """Start a test of the alarm of a device."""
         device_type = self._devices.get(device_id, {}).get(ATTR_DEVICE_TYPE)
         if device_type is None:
             raise UnsupportedError(f"Unknown device {device_id}")
@@ -54,14 +59,17 @@ class K1Hub(ElroHub):
         await self.api.async_process_command(command, device_ID=device_id)
 
     async def silence_alarm(self, device_id: int) -> None:
+        """Silence the alarm of a device."""
         await self.api.async_process_command(SILENCE_ALARM, device_ID=device_id)
 
     async def set_socket(self, device_id: int, on: bool) -> None:
+        """Switch a socket on or off."""
         await self.api.async_process_command(
             SOCKET_ON if on else SOCKET_OFF, device_ID=device_id
         )
 
     async def set_name(self, device_id: int, name: str) -> None:
+        """Set the name of a device."""
         await self.api.async_process_command(
             SET_DEVICE_NAME, device_ID=device_id, device_name=name
         )

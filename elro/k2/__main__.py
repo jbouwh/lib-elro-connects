@@ -21,20 +21,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime
 import logging
 import sys
-from datetime import datetime
 
-from elro.k2.gateway import (
-    PAIRING_TIMEOUT_SECONDS,
-    K2Gateway,
-    discover_gateway,
-)
+from elro.k2.gateway import PAIRING_TIMEOUT_SECONDS, K2Gateway, discover_gateway
 from elro.k2.models import SubDevice, UpdateSource
 
 
 def _fmt_device(device: SubDevice) -> str:
-    model = ", ".join(device.profile.model_hints) if device.profile.model_hints else device.device_type
+    model = (
+        ", ".join(device.profile.model_hints)
+        if device.profile.model_hints
+        else device.device_type
+    )
     return (
         f"Sub {device.sub_id:2d}  {device.profile.name} ({model})"
         f"   signal={device.signal_bars}  battery={device.battery_pct}%"
@@ -45,7 +45,11 @@ def _fmt_device(device: SubDevice) -> str:
 def _on_update(sub_id: int, device: SubDevice, source: UpdateSource) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     tag = f"[{source.name:4s}]"
-    model = ", ".join(device.profile.model_hints) if device.profile.model_hints else device.device_type
+    model = (
+        ", ".join(device.profile.model_hints)
+        if device.profile.model_hints
+        else device.device_type
+    )
     print(
         f"{ts}  {tag}  sub={sub_id}"
         f"  {device.profile.name} ({model})"
@@ -61,11 +65,15 @@ async def _get_gateway(args: argparse.Namespace) -> K2Gateway | None:
     print(f"Searching for K2 on {args.broadcast} …", flush=True)
     gw = await discover_gateway(broadcast=args.broadcast, timeout=args.timeout)
     if gw is None:
-        print("No K2 found. Use --gateway-ip and --device-name to skip discovery.", file=sys.stderr)
+        print(
+            "No K2 found. Use --gateway-ip and --device-name to skip discovery.",
+            file=sys.stderr,
+        )
     return gw
 
 
 async def cmd_sync(args: argparse.Namespace) -> int:
+    """List the devices of the gateway."""
     gw = await _get_gateway(args)
     if gw is None:
         return 1
@@ -83,6 +91,7 @@ async def cmd_sync(args: argparse.Namespace) -> int:
 
 
 async def cmd_listen(args: argparse.Namespace) -> int:
+    """Print the updates that the gateway pushes."""
     gw = await _get_gateway(args)
     if gw is None:
         return 1
@@ -103,6 +112,7 @@ async def cmd_listen(args: argparse.Namespace) -> int:
 
 
 async def cmd_gateway_info(args: argparse.Namespace) -> int:
+    """Show information about the gateway."""
     gw = await _get_gateway(args)
     if gw is None:
         return 1
@@ -133,11 +143,16 @@ async def cmd_pair(args: argparse.Namespace) -> int:
         before = await gw.sync_devices()
         print(f"Currently paired: {sorted(before)}")
         print(f"\nOpening join window for {args.pair_timeout:.0f} s …")
-        print("Trigger the detector's pairing action now "
-              "(usually holding its test button; see the manual for your model).\n")
+        print(
+            "Trigger the detector's pairing action now "
+            "(usually holding its test button; see the manual for your model).\n"
+        )
         result = await gw.pair_new_device(timeout=args.pair_timeout)
         if result is None:
-            print("Nothing joined — the window closed with no new device.", file=sys.stderr)
+            print(
+                "Nothing joined — the window closed with no new device.",
+                file=sys.stderr,
+            )
             return 1
         note = " (slot was already in use)" if result.already_known else ""
         print(f"Joined: {_fmt_device(result.device)}{note}")
@@ -170,9 +185,17 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("command", nargs="?", default="sync", choices=list(_COMMANDS))
     parser.add_argument("--gateway-ip", help="Skip discovery and use this gateway IP.")
-    parser.add_argument("--device-name", help="Gateway device name (e.g. ST_1234567890).")
-    parser.add_argument("--broadcast", default="255.255.255.255", help="Broadcast address for discovery.")
-    parser.add_argument("--timeout", type=float, default=5.0, help="Discovery timeout in seconds.")
+    parser.add_argument(
+        "--device-name", help="Gateway device name (e.g. ST_1234567890)."
+    )
+    parser.add_argument(
+        "--broadcast",
+        default="255.255.255.255",
+        help="Broadcast address for discovery.",
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=5.0, help="Discovery timeout in seconds."
+    )
     parser.add_argument(
         "--pair-timeout",
         type=float,
@@ -180,7 +203,8 @@ def _parse_args() -> argparse.Namespace:
         help="How long the 'pair' command holds the join window open, in seconds.",
     )
     parser.add_argument(
-        "--verbose", "-v",
+        "--verbose",
+        "-v",
         action="store_true",
         help="Enable DEBUG logging from the library (shows source=PUSH/POLL lines).",
     )

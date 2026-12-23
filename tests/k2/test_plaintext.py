@@ -46,10 +46,10 @@ async def test_activation_falls_back_to_plain_json(monkeypatch) -> None:
     class PlainHub:
         def sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
             sent.append(payload)
-            if (obj := decode_plain_message(payload)) is not None:
-                if obj["action"] == "IOT_KEY?":
-                    reply = json.loads(REPLY) | {PLAINTEXT_MARKER: True}
-                    gateway._on_message(reply, "192.0.2.1")
+            obj = decode_plain_message(payload)
+            if obj is not None and obj["action"] == "IOT_KEY?":
+                reply = json.loads(REPLY) | {PLAINTEXT_MARKER: True}
+                gateway._on_message(reply, "192.0.2.1")
 
         def close(self) -> None:
             pass

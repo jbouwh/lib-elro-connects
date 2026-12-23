@@ -32,6 +32,7 @@ def assert_device_matches(device: Any, expected: dict[str, Any]) -> None:
     Enum fields are compared by .name so fixtures can use plain strings like "CLEAR".
     """
     from enum import Enum
+
     for field, value in expected.items():
         if field == "profile_name":
             actual: Any = device.profile.name
@@ -40,6 +41,4 @@ def assert_device_matches(device: Any, expected: dict[str, Any]) -> None:
         # Compare enums by name so fixtures don't need to import Python types
         if isinstance(actual, Enum):
             actual = actual.name
-        assert actual == value, (
-            f"Field {field!r}: expected {value!r}, got {actual!r}"
-        )
+        assert actual == value, f"Field {field!r}: expected {value!r}, got {actual!r}"

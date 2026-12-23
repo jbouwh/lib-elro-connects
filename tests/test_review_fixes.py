@@ -5,14 +5,13 @@ import dataclasses
 import gc
 import json
 import socket
-import weakref
 from unittest.mock import AsyncMock
+import weakref
 
 import pytest
 
 from elro.k1.hub import K1Hub
-from elro.k2 import gateway as gateway_mod
-from elro.k2 import transport as transport_mod
+from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.gateway import K2Gateway
 from elro.k2.hub import device_data
 from elro.k2.models import AlarmState
@@ -154,7 +153,10 @@ def test_only_the_padding_is_stripped_from_names(padded, name):
 async def test_k1_names_of_unreported_devices_are_ignored():
     hub = K1Hub("192.0.2.1", "ST_1234567890ab")
     hub.api.async_process_command = AsyncMock(
-        side_effect=[{1: {"device_type": "CO_ALARM"}}, {1: {"name": "a"}, 2: {"name": "b"}}]
+        side_effect=[
+            {1: {"device_type": "CO_ALARM"}},
+            {1: {"name": "a"}, 2: {"name": "b"}},
+        ]
     )
     assert await hub.get_devices() == {1: {"device_type": "CO_ALARM", "name": "a"}}
 
@@ -287,9 +289,7 @@ def test_short_thermostat_status_keeps_the_temperature():
     record = "01" + "0215" + "4" + "0" + "57" + "54" + "52"
     existing = parse_status_record(record)
 
-    device = parse_sub_device_info_response(
-        frame(66, "00010215", "045754"), existing
-    )
+    device = parse_sub_device_info_response(frame(66, "00010215", "045754"), existing)
 
     assert existing.temperature_c is not None
     assert device.temperature_c == existing.temperature_c
@@ -327,9 +327,7 @@ async def test_query_response_keeps_a_newer_push(push, attribute, value):
     task = asyncio.ensure_future(gateway.get_sub_device_info(1))
     await asyncio.sleep(0)
     gateway._on_push_update(push)
-    gateway._on_sub_device_info(
-        frame(66, "00010018", "0457AA0000D2040037080190000000")
-    )
+    gateway._on_sub_device_info(frame(66, "00010018", "0457AA0000D2040037080190000000"))
 
     assert getattr(await task, attribute) == value
     assert getattr(gateway.devices[1], attribute) == value
@@ -534,7 +532,7 @@ async def test_only_co2_detectors_are_queried(fast):
 
     task = asyncio.ensure_future(gateway.sync_devices())
     await asyncio.sleep(0)
-    for record in ("01001840" "57AA55", "02010240" "571532", "03021540" "575452"):
+    for record in ("0100184057AA55", "02010240571532", "03021540575452"):
         gateway._on_sync_response(frame(55, record))
     await task
 
@@ -567,9 +565,7 @@ async def test_lost_reply_does_not_age_the_next_one(monkeypatch):
     monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
     query = asyncio.ensure_future(gateway.get_sub_device_info(1))
     await asyncio.sleep(0)
-    gateway._on_sub_device_info(
-        frame(66, "00010018", "0457AA0000D2040037080190000000")
-    )
+    gateway._on_sub_device_info(frame(66, "00010018", "0457AA0000D2040037080190000000"))
 
     assert (await query).co2_ppm == 400
 

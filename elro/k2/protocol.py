@@ -26,7 +26,8 @@ PLAINTEXT_MARKER: str = "_plaintext"
 
 
 def encrypt_message(text: str) -> bytes:
-    seed = random.randrange(256)
+    """Obfuscate a message with the XOR scheme of the K2."""
+    seed = random.randrange(256)  # noqa: S311, obfuscation only
     key = seed ^ XOR_CONST
     return bytes([seed]) + bytes(b ^ key for b in text.encode("utf-8"))
 
@@ -49,6 +50,7 @@ def decode_plain_message(packet: bytes) -> dict[str, Any] | None:
 
 
 def decrypt_message(packet: bytes) -> tuple[str, dict[str, Any] | None]:
+    """Deobfuscate a packet into its text and parsed JSON, if any."""
     if not packet:
         return "", None
     key = packet[0] ^ XOR_CONST
@@ -69,10 +71,12 @@ def _compact(obj: dict[str, Any]) -> str:
 
 
 def build_discovery(device_name: str = "NULL") -> str:
+    """Build the frame that asks gateways to answer."""
     return _compact({"action": "IOT_KEY?", "devID": device_name})
 
 
 def build_activation(device_name: str) -> str:
+    """Build the frame that activates a gateway."""
     return _compact({"action": "IOT_KEY?", "devID": device_name})
 
 
@@ -84,31 +88,37 @@ def build_app_send(
     rev_str2: str = "",
     rev_str3: str = "",
 ) -> str:
-    return _compact({
-        "action": "APP_SEND",
-        "devID": device_name,
-        "msg": {
-            "msg_ID": msg_id,
-            "CMD_CODE": cmd_code,
-            "rev_str1": rev_str1,
-            "rev_str2": rev_str2,
-            "rev_str3": rev_str3,
-        },
-    })
+    """Build an appSend frame with a command for the gateway."""
+    return _compact(
+        {
+            "action": "APP_SEND",
+            "devID": device_name,
+            "msg": {
+                "msg_ID": msg_id,
+                "CMD_CODE": cmd_code,
+                "rev_str1": rev_str1,
+                "rev_str2": rev_str2,
+                "rev_str3": rev_str3,
+            },
+        }
+    )
 
 
 def build_ack(device_name: str, msg_id: int, ack_for_code: int = 11) -> str:
-    return _compact({
-        "action": "APP_ACK",
-        "devID": device_name,
-        "msg": {
-            "msg_ID": msg_id,
-            "CMD_CODE": 11,
-            "rev_str1": str(ack_for_code),
-            "rev_str2": "OK",
-            "rev_str3": "",
-        },
-    })
+    """Build the acknowledgement of a frame of the gateway."""
+    return _compact(
+        {
+            "action": "APP_ACK",
+            "devID": device_name,
+            "msg": {
+                "msg_ID": msg_id,
+                "CMD_CODE": 11,
+                "rev_str1": str(ack_for_code),
+                "rev_str2": "OK",
+                "rev_str3": "",
+            },
+        }
+    )
 
 
 def timezone_offset_code() -> str:
@@ -117,6 +127,7 @@ def timezone_offset_code() -> str:
     Matches CoderUtils.getTimeZoneOffset(): 00HHMM for positive, 01HHMM for negative.
     """
     from datetime import datetime
+
     offset = datetime.now().astimezone().utcoffset()
     if offset is None:
         return "000000"

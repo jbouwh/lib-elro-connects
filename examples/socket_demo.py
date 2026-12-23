@@ -1,8 +1,8 @@
 """Socket demo test code."""
 
 import asyncio
-import sys
 from datetime import datetime
+import sys
 
 from elro.api import K1
 from elro.command import (
@@ -18,7 +18,7 @@ class SocketDemo(K1):
     """Class to test Elro connects sockets."""
 
     async def async_show_status(self) -> None:
-        """Main routine to demonstrate the API code."""
+        """Demonstrate the API code."""
         # You can call await self.async_connect() but if there is no actice session
         # await self.async_connect() will be called for you
 
@@ -36,7 +36,7 @@ class SocketDemo(K1):
                     f"{key} ({item.get('name')}): status={item['device_state']} data={item['device_status_data']}"
                 )
                 print(f"> {device_states[key]}")
-        except Exception as err:  # pylint: disable=broad-except
+        except Exception as err:  # noqa: BLE001, keep the demo running  # pylint: disable=broad-except
             print(f"Exception caught {err.args}")
         await self.async_disconnect()
 
