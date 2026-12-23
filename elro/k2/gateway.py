@@ -407,7 +407,18 @@ class K2Gateway:
             try:
                 return await self._sync_devices()
             finally:
-                self._sync_stamp = None
+                if self._sync_stamp is not None:
+                    # Left early: the records can still arrive, and stay as old
+                    # as their request
+                    asyncio.get_running_loop().call_later(
+                        _SYNC_COLLECT_SECONDS, self._end_collection, self._sync_stamp
+                    )
+
+    def _end_collection(self, stamp: int) -> None:
+        """Stop dating status records to an abandoned request."""
+        # A newer sync has a stamp of its own
+        if self._sync_stamp == stamp:
+            self._sync_stamp = None
 
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
