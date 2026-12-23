@@ -574,3 +574,49 @@ async def test_name_is_not_given_to_a_same_type_device_that_joined(fast):
     gateway._on_sync_response(frame(55, SMOKE))
 
     assert (await task)[1].nickname is None
+
+
+async def test_only_co2_detectors_are_queried(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway.get_sub_device_info = AsyncMock(return_value=None)
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    for record in ("0100184057AA55", "02010240571532", "03021540575452"):
+        gateway._on_sync_response(frame(55, record))
+    await task
+
+    gateway.get_sub_device_info.assert_awaited_once_with(1)
+
+
+async def test_reply_from_before_a_rejoin_keeps_a_push(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    # The same kind of device takes the slot, and alarms
+    gateway._on_add_sub_device(frame(62, "0001001301"))
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+
+async def test_lost_reply_does_not_age_the_next_one(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_REPLY_WINDOW", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_push_update(frame(19, "00010018", "0801F4"))
+    await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010018", "0457AA0000D2040037080190000000"))
+
+    assert (await query).co2_ppm == 400

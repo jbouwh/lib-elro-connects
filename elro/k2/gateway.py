@@ -157,6 +157,9 @@ _GATEWAY_INFO_TIMEOUT: float = 3.0
 # unreachable in normal operation; it exists to bound the pathological case, not
 # to be waited on.
 _SUB_INFO_TIMEOUT: float = 2.0
+# How long after a query a reply can still be taken for its answer.  Later
+# replies belong to newer queries, so a lost reply must not stay outstanding.
+_SUB_INFO_REPLY_WINDOW: float = 5.0
 # How long to listen after a command before deciding nothing is coming and
 # re-sending it.  The vendor waits 1.0 s (UdpControlProxy.onResendMessage); the
 # reference hub answered CMD_CODE 54 in 26-105 ms in every measured exchange, so
@@ -219,9 +222,8 @@ class K2Gateway:
         self._sync_stamp: int | None = None
         # The hub numbers its own frames, so a reply cannot be matched to its
         # query.  The hub answers in order: a reply is dated to the oldest query
-        # that can still be answered.  A lost reply must not age all later ones,
-        # so no more than two queries are kept.
-        self._query_stamps: dict[int, collections.deque[int]] = {}
+        # that can still be answered.  Per query its stamp and send time.
+        self._query_stamps: dict[int, collections.deque[tuple[int, float]]] = {}
         self._replied_stamps: dict[int, int] = {}
         # Gateway info state: set while CMD_CODE 12 is in flight
         self._pending_gateway_info: asyncio.Future[GatewayInfo] | None = None
@@ -482,13 +484,12 @@ class K2Gateway:
         # The universal 14-char sync records only carry signal + battery for
         # CO2/TH devices — not actual measurements.  Query each one individually
         # via CMD_CODE 16 → 66 to populate co2_ppm, temperature_c, humidity_pct.
+        # Other devices with a temperature report their readings in the sync
+        # record, and their reply would replace that status with a shorter one.
         co2_th_ids = [
             sid
             for sid in device_ids
-            if any(
-                c.key in {"co2", "temperature", "humidity"}
-                for c in self._devices[sid].profile.capabilities
-            )
+            if any(c.key == "co2" for c in self._devices[sid].profile.capabilities)
         ]
         if co2_th_ids:
             _LOGGER.debug(
@@ -701,7 +702,7 @@ class K2Gateway:
         ``parse_sub_device_info_response`` decodes.
 
         This is called automatically by ``sync_devices`` for every device whose
-        profile includes CO2/TH capabilities, because the universal 14-char
+        profile includes a CO2 capability, because the universal 14-char
         CMD_CODE 55/56 sync records only carry signal + battery — not actual
         measurement readings.
 
@@ -718,7 +719,9 @@ class K2Gateway:
         future: asyncio.Future[SubDevice] = loop.create_future()
         self._pending_sub_info[sub_id] = future
         sent = self._query_stamps.setdefault(sub_id, collections.deque(maxlen=2))
-        sent.append(next(self._stamps))
+        while sent and loop.time() - sent[0][1] > _SUB_INFO_REPLY_WINDOW:
+            sent.popleft()
+        sent.append((next(self._stamps), loop.time()))
         sub_id_hex = f"{sub_id:04X}"
         self._send(
             build_app_send(
@@ -1168,7 +1171,7 @@ class K2Gateway:
         if device is None:
             return
         if sent := self._query_stamps.get(sub_id):
-            self._replied_stamps[sub_id] = sent.popleft()
+            self._replied_stamps[sub_id] = sent.popleft()[0]
 
         device = self._store(device, self._replied_stamps.get(sub_id))
         _LOGGER.debug(
@@ -1245,12 +1248,11 @@ class K2Gateway:
         already_known = device.sub_id in self._devices
         # A detector re-paired into its old slot keeps what was learned about it
         # before — the join frame carries no measurements and no nickname.
-        # Responses to earlier requests are about what was in the slot before
+        # Responses to earlier requests are about what was in the slot before.
+        # Their stamps are kept, so they are recognised as older than the join
         stamp = next(self._stamps)
         self._slot_since[device.sub_id] = stamp
         self._field_stamps.pop(device.sub_id, None)
-        self._query_stamps.pop(device.sub_id, None)
-        self._replied_stamps.pop(device.sub_id, None)
         device = self._store(device, stamp)
         _LOGGER.info(
             "Sub-device joined: sub_id=%d type=%s profile=%s already_known=%s source=PAIRED",
