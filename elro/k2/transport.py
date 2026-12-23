@@ -114,8 +114,11 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._refs > 0 or self._transport is None:
             return
         self._closing = True
-        # The loop need not be running here, the transport keeps it alive
-        self._closed = self._loop().create_future()
+        # The transport keeps its loop alive.  A loop that is not running
+        # closes the socket before anything that is started on it later, and if
+        # it is closed instead, a pending future would keep it alive.
+        loop = self._loop()
+        self._closed = loop.create_future() if loop.is_running() else None
         self._transport.close()
         self._transport = None
         _LOGGER.debug("Shared UDP socket on port %d closed", UDP_PORT)

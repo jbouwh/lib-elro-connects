@@ -2,8 +2,10 @@
 
 import asyncio
 import dataclasses
+import gc
 import json
 import socket
+import weakref
 from unittest.mock import AsyncMock
 
 import pytest
@@ -340,3 +342,94 @@ def test_zero_reading_of_a_temperature_sensor_is_not_a_deleted_slot():
     assert (data["temperature"], data["humidity"]) == (0, 0)
     # A slot without a battery level is empty
     assert parse_status_record("01" + "0102" + "0" + "0" + "00" + "0000") is None
+
+
+# sub 1, smoke alarm, clear and alarm
+CLEAR_STATUS = "0457AA00"
+ALARM_STATUS = "04575500"
+SMOKE_ALARMING = "01001340575500"
+
+
+async def test_older_sync_response_keeps_a_push(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+    notified = []
+    gateway.add_update_callback(lambda _id, device, _source: notified.append(device))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].alarm_state is AlarmState.ALARM
+    assert notified[-1].alarm_state is AlarmState.ALARM
+
+
+@pytest.mark.parametrize("reply", ["045755", "0457AA"])
+async def test_query_response_does_not_undo_a_newer_sync(fast, reply):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", CLEAR_STATUS))
+    sync = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_sync_response(frame(55, SMOKE_ALARMING))
+    gateway._on_sub_device_info(frame(66, "00010013", reply))
+
+    assert (await query).alarm_state is AlarmState.ALARM
+    assert (await sync)[1].alarm_state is AlarmState.ALARM
+
+
+async def test_query_response_for_a_replaced_slot_is_ignored():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", CLEAR_STATUS))
+    # A water alarm takes the slot
+    gateway._on_add_sub_device(frame(62, "0001000401"))
+    gateway._on_sub_device_info(frame(66, "00010013", "045755"))
+
+    device = await query
+    assert device.device_type == "004"
+    assert device.alarm_state is AlarmState.CLEAR
+
+
+async def test_one_query_at_a_time_per_slot():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+    first = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    second = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    assert len(gateway._transport.sent) == 1
+
+    gateway._on_push_update(frame(19, "00010018", "0801F4"))
+    old_reply = frame(66, "00010018", "0457AA0000D2040037080190000000")
+    gateway._on_sub_device_info(old_reply)
+    assert (await first).co2_ppm == 500
+    await asyncio.sleep(0)
+    assert len(gateway._transport.sent) == 2
+
+    gateway._on_sub_device_info(old_reply)
+    # The second query was sent after the push, its response is newer
+    assert (await second).co2_ppm == 400
+
+
+def test_loop_closed_right_after_close_is_not_kept(monkeypatch):
+    monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
+    loop = asyncio.new_event_loop()
+    handle = loop.run_until_complete(transport_mod.open_sniffer(lambda *_: None))
+    handle.close()
+    loop.close()
+
+    reference = weakref.ref(loop)
+    del loop, handle
+    gc.collect()
+
+    assert reference() is None
