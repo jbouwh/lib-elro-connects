@@ -120,7 +120,6 @@ class _SharedSocket(asyncio.DatagramProtocol):
         if self._closed is not None:
             # Shielded: a cancelled reconnect must not cancel the shared future
             await asyncio.shield(self._closed)
-            self._closed = None
         loop = asyncio.get_running_loop()
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
         try:
@@ -199,9 +198,14 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._closing:
-            if self._closed is not None and not self._closed.done():
+            # Waiters hold the future themselves. Keeping it, or a lock that has
+            # been waited for, would keep the event loop alive.
+            closed, self._closed = self._closed, None
+            if closed is not None and not closed.done():
                 # The socket is closed right after this callback returns
-                self._closed.set_result(None)
+                closed.set_result(None)
+            if not self._lock.locked():
+                self._lock = asyncio.Lock()
             return
         _LOGGER.warning("UDP connection lost: %s", exc)
         self._transport = None

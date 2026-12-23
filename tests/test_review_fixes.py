@@ -12,7 +12,7 @@ from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.gateway import K2Gateway
 from elro.k2.hub import device_data
 from elro.k2.models import AlarmState
-from elro.k2.parser import parse_status_record
+from elro.k2.parser import parse_status_record, parse_sub_device_info_response
 from elro.k2.protocol import decrypt_message, encrypt_message
 from elro.utils import decode_name
 
@@ -66,6 +66,7 @@ async def test_sync_keeps_an_alarm_pushed_during_name_collection(fast):
 
 async def test_overlapping_syncs_both_get_the_devices(fast):
     gateway = make_gateway()
+    gateway._activated = True
     gateway.sync_device_names = AsyncMock(return_value={})
 
     def reply(payload, _addr):
@@ -254,3 +255,38 @@ async def test_cancelling_a_superseded_round_keeps_the_window_open():
 
 def test_leading_whitespace_before_a_frame_is_accepted():
     assert decrypt_message(encrypt_message(' \r\n{"action":"x"}'))[1] == {"action": "x"}
+
+
+async def test_cancelled_connect_keeps_the_new_connection(monkeypatch):
+    handles = []
+
+    async def open_transport(_name, _listener):
+        handles.append(FakeTransport())
+        return handles[-1]
+
+    monkeypatch.setattr(gateway_mod, "open_transport", open_transport)
+    gateway = K2Gateway("192.0.2.1", "ST_1234567890")
+    gateway.activate = AsyncMock(side_effect=asyncio.Event().wait)
+    first = asyncio.ensure_future(gateway.connect())
+    await asyncio.sleep(0)
+    await gateway.disconnect()
+    gateway.activate = AsyncMock(return_value=True)
+    await gateway.connect()
+
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    assert gateway._transport is handles[1]
+
+
+def test_short_thermostat_status_keeps_the_temperature():
+    record = "01" + "0215" + "4" + "0" + "57" + "54" + "52"
+    existing = parse_status_record(record)
+
+    device = parse_sub_device_info_response(
+        frame(66, "00010215", "045754"), existing
+    )
+
+    assert existing.temperature_c is not None
+    assert device.temperature_c == existing.temperature_c

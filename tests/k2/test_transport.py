@@ -23,6 +23,8 @@ gateway that did not ask for it.
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from typing import Any
 
 import pytest
@@ -382,3 +384,25 @@ async def test_the_right_device_name_does_activate() -> None:
     )
 
     assert gw._activation_ack.done()
+
+
+def test_a_closed_loop_can_be_collected() -> None:
+    """The shared socket of a loop must not keep that loop alive."""
+
+    async def cycle() -> None:
+        # Two openings at once, so the lock is waited for
+        handles = await asyncio.gather(
+            open_transport(HOUSE, _Recorder()), open_transport(GARAGE, _Recorder())
+        )
+        for handle in handles:
+            handle.close()
+        await asyncio.sleep(0)
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(cycle())
+    loop.close()
+    reference = weakref.ref(loop)
+    del loop
+    gc.collect()
+
+    assert reference() is None

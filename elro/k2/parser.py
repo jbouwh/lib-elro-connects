@@ -110,8 +110,11 @@ def _with_thermostat_status(device: SubDevice) -> SubDevice:
         valve_open=status.valve_open,
         window_open=status.window_open,
         thermostat_mode=status.mode,
-        # The measured room temperature shares the field of the CO2/TH detector
-        temperature_c=status.current_temperature_c,
+        # The measured room temperature shares the field of the CO2/TH detector,
+        # a short status does not report it
+        temperature_c=device.temperature_c
+        if status.current_temperature_c is None
+        else status.current_temperature_c,
     )
 
 
