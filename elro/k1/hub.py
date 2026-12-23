@@ -37,7 +37,10 @@ class K1Hub(ElroHub):
     async def get_devices(self) -> dict[int, DeviceData]:
         devices = await self.api.async_process_command(GET_ALL_EQUIPMENT_STATUS) or {}
         names = await self.api.async_process_command(GET_DEVICE_NAMES)
-        update_state_data(devices, names)
+        # Devices without a status, like unsupported types, are not reported
+        update_state_data(
+            devices, {key: value for key, value in (names or {}).items() if key in devices}
+        )
         self._devices = devices
         return devices
 

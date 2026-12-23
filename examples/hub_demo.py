@@ -11,6 +11,8 @@ K2 support is experimental.
 Add --test DEVICE_ID to sound the alarm of one device for a few seconds.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import logging

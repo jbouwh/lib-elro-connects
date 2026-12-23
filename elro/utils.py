@@ -52,7 +52,8 @@ AUCHCRCLO = (
 def decode_name(name_hex: str) -> str:
     """Decode a GBK name field, padded with "@" and terminated with "$"."""
     name = bytes.fromhex(name_hex).decode("gbk", errors="replace")
-    return name[name.rfind("@") + 1 :].split("$")[0]
+    # Only the leading "@" is padding, a name can contain one too
+    return name.split("$")[0].lstrip("@")
 
 
 def get_string_from_ascii(input_string):
