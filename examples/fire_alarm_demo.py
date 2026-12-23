@@ -1,19 +1,19 @@
 """Example code to demonstrate the elro connects PI API with a firealarms."""
 
 import asyncio
+from datetime import datetime
 import logging
 import sys
-from datetime import datetime
 
 from elro.api import K1
 from elro.command import (
+    GET_ALL_EQUIPMENT_STATUS,
+    GET_DEVICE_NAMES,
     GET_SCENES,
     SET_DEVICE_NAME,
-    SYN_DEVICE_STATUS,
-    GET_DEVICE_NAMES,
-    GET_ALL_EQUIPMENT_STATUS,
-    TEST_ALARM,
     SILENCE_ALARM,
+    SYN_DEVICE_STATUS,
+    TEST_ALARM,
 )
 from elro.utils import update_state_data
 
@@ -24,7 +24,7 @@ class AlarmDemo(K1):
     """Class to demonstrate Elro connects fire alarms."""
 
     async def async_demo1(self) -> None:
-        """Main routine to demonstrate the API code."""
+        """Demonstrate the API code."""
         # You can call await self.async_connect() but if there is no actice session
         # await self.async_connect() will be called for you
 
@@ -38,13 +38,13 @@ class AlarmDemo(K1):
                     print(
                         f"{key} ({item.get('name')}): status={item['device_state']} data={item['device_status_data']}"
                     )
-            except Exception as err:  # pylint: disable=broad-except
+            except Exception as err:  # noqa: BLE001, keep the demo running
                 print(f"Exception caught {err.args}")
             finally:
                 await asyncio.sleep(INTERVAL)
 
     async def async_demo2(self) -> None:
-        """Main routine to demonstrate the API code."""
+        """Demonstrate the API code."""
         logging.basicConfig(level=logging.DEBUG)
         # You can call await self.async_connect() but if there is no actice session
         # await self.async_connect() will be called for you

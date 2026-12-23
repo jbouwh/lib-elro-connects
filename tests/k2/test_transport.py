@@ -69,6 +69,7 @@ class _Recorder:
 
 # ── routing ───────────────────────────────────────────────────────────────────
 
+
 def test_each_gateway_only_sees_its_own_hub() -> None:
     """The regression: hub A's frames must never land in hub B's listener."""
     shared = _SharedSocket()
@@ -162,6 +163,7 @@ def test_a_stale_handle_cannot_unregister_its_replacement() -> None:
 
 # ── the socket itself ─────────────────────────────────────────────────────────
 
+
 async def test_two_gateways_bind_the_port_once() -> None:
     """The whole point: N gateways, one socket."""
     house = await open_transport(HOUSE, _Recorder())
@@ -193,7 +195,9 @@ async def test_closing_a_handle_twice_does_not_drop_someone_elses_reference() ->
     house.close()
     house.close()
 
-    assert shared_socket_is_open(), "a double close released a reference it did not hold"
+    assert shared_socket_is_open(), (
+        "a double close released a reference it did not hold"
+    )
     garage.close()
 
 
@@ -220,6 +224,7 @@ async def test_discovery_can_run_while_a_gateway_is_connected() -> None:
 
 # ── end to end through two real gateways ──────────────────────────────────────
 
+
 async def test_two_gateways_do_not_share_a_device_table() -> None:
     """Hub A's sync response used to populate hub B's devices, ids and all."""
     shared = _SharedSocket()
@@ -242,7 +247,9 @@ async def test_a_gateway_follows_its_hub_to_a_new_address() -> None:
     gw = K2Gateway(HOUSE_IP, HOUSE)
     gw._activation_ack = asyncio.get_running_loop().create_future()
 
-    gw._on_message({"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, "192.168.3.99")
+    gw._on_message(
+        {"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, "192.168.3.99"
+    )
 
     assert gw.ip == "192.168.3.99"
 
@@ -258,8 +265,9 @@ async def test_an_unlabelled_frame_does_not_move_a_gateway() -> None:
 
 # ── discovery ─────────────────────────────────────────────────────────────────
 
+
 @pytest.fixture
-def _fake_broadcast(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+def fake_broadcast(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Answer any discovery broadcast with the hubs in the returned list."""
     hubs: list[dict[str, Any]] = []
 
@@ -273,7 +281,11 @@ def _fake_broadcast(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
             del payload, addr
             for hub in hubs:
                 listener(
-                    {"action": "NODE_ACK", "devID": hub["dev_id"], "msg": {"CMD_CODE": 0}},
+                    {
+                        "action": "NODE_ACK",
+                        "devID": hub["dev_id"],
+                        "msg": {"CMD_CODE": 0},
+                    },
                     hub["ip"],
                 )
 
@@ -285,14 +297,16 @@ def _fake_broadcast(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 
 async def test_discover_gateways_returns_every_responder(
-    _fake_broadcast: list[dict[str, Any]],
+    fake_broadcast: list[dict[str, Any]],
 ) -> None:
     from elro.k2.gateway import discover_gateways
 
-    _fake_broadcast.extend([
-        {"dev_id": HOUSE, "ip": HOUSE_IP},
-        {"dev_id": GARAGE, "ip": GARAGE_IP},
-    ])
+    fake_broadcast.extend(
+        [
+            {"dev_id": HOUSE, "ip": HOUSE_IP},
+            {"dev_id": GARAGE, "ip": GARAGE_IP},
+        ]
+    )
 
     found = await discover_gateways(timeout=0.1)
 
@@ -303,15 +317,17 @@ async def test_discover_gateways_returns_every_responder(
 
 
 async def test_discover_gateway_still_returns_one(
-    _fake_broadcast: list[dict[str, Any]],
+    fake_broadcast: list[dict[str, Any]],
 ) -> None:
     """The singular form stays available and stays fast."""
     from elro.k2.gateway import discover_gateway
 
-    _fake_broadcast.extend([
-        {"dev_id": HOUSE, "ip": HOUSE_IP},
-        {"dev_id": GARAGE, "ip": GARAGE_IP},
-    ])
+    fake_broadcast.extend(
+        [
+            {"dev_id": HOUSE, "ip": HOUSE_IP},
+            {"dev_id": GARAGE, "ip": GARAGE_IP},
+        ]
+    )
 
     async with asyncio.timeout(1.0):
         gw = await discover_gateway(timeout=30.0)
@@ -321,7 +337,7 @@ async def test_discover_gateway_still_returns_one(
 
 
 async def test_discover_gateways_returns_empty_when_nothing_answers(
-    _fake_broadcast: list[dict[str, Any]],
+    fake_broadcast: list[dict[str, Any]],
 ) -> None:
     from elro.k2.gateway import discover_gateways
 
@@ -329,6 +345,7 @@ async def test_discover_gateways_returns_empty_when_nothing_answers(
 
 
 # ── what the integration's manual-entry validation rests on ───────────────────
+
 
 async def test_a_mistyped_device_name_never_activates() -> None:
     """Routing turns a wrong devID from a silent failure into a detectable one.
@@ -345,7 +362,9 @@ async def test_a_mistyped_device_name_never_activates() -> None:
     gw._activation_ack = asyncio.get_running_loop().create_future()
 
     # The real hub answers with its own name, not the one it was called by.
-    shared.dispatch({"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, HOUSE_IP)
+    shared.dispatch(
+        {"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, HOUSE_IP
+    )
 
     assert not gw._activation_ack.done()
     assert gw.activated is False
@@ -358,6 +377,8 @@ async def test_the_right_device_name_does_activate() -> None:
     shared.register(HOUSE, gw._on_message)
     gw._activation_ack = asyncio.get_running_loop().create_future()
 
-    shared.dispatch({"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, HOUSE_IP)
+    shared.dispatch(
+        {"action": "NODE_ACK", "devID": HOUSE, "msg": {"CMD_CODE": 0}}, HOUSE_IP
+    )
 
     assert gw._activation_ack.done()

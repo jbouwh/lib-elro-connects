@@ -1,20 +1,19 @@
 """Elro Connects cloud authentication."""
 
 from __future__ import annotations
+
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
-from json import dumps
 from dataclasses import dataclass
+from datetime import datetime
+import json
+from json import dumps
+import logging
+import socket
 from typing import TypedDict
 
-
-import socket
-import json
-import logging
 import aiohttp
-
 
 CLIENT_TYPE = "APP"
 PID = "01288154146"
@@ -88,14 +87,16 @@ class ElroConnectsSession:
             "Content-Type": "application/json",
         }
         domain = await self._async_get_domain()
-        async with self._async_websession() as session:
-            # Serialize explicitly, a passed session has its own json_serialize
-            async with session.post(
+        # Serialize explicitly, a passed session has its own json_serialize
+        async with (
+            self._async_websession() as session,
+            session.post(
                 BASE_UAA_URL + domain + "/login",
                 data=dumps(body),
                 headers=headers,
-            ) as resp:
-                response = await resp.json()
+            ) as resp,
+        ):
+            response = await resp.json()
 
         response["last_login"] = datetime.now()
 
@@ -161,13 +162,15 @@ class ElroConnectsSession:
         }
 
         domain = await self._async_get_domain()
-        async with self._async_websession() as session:
-            async with session.get(
+        async with (
+            self._async_websession() as session,
+            session.get(
                 BASE_USER_URL + domain + "/device",
                 headers=headers,
-            ) as resp:
-                response = await resp.json()
-        connector_list = [
+            ) as resp,
+        ):
+            response = await resp.json()
+        return [
             ElroConnectsConnector(
                 dev_id=connector["devTid"],
                 ctrl_key=connector["ctrlKey"],
@@ -181,5 +184,3 @@ class ElroConnectsSession:
             )
             for connector in response
         ]
-
-        return connector_list

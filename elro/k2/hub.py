@@ -86,6 +86,7 @@ class K2Hub(ElroHub):
         self.gateway = K2Gateway(host, hub_id)
 
     async def connect(self) -> None:
+        """Connect to the hub."""
         try:
             await self.gateway.connect()
         except OSError as err:
@@ -95,10 +96,12 @@ class K2Hub(ElroHub):
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
 
     async def disconnect(self) -> None:
+        """Disconnect from the hub."""
         await self.gateway.disconnect()
 
     async def get_devices(self) -> dict[int, DeviceData]:
         # The activation also keeps the session alive
+        """Return the devices by device id."""
         if not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
         devices = await self.gateway.sync_devices()
@@ -109,12 +112,16 @@ class K2Hub(ElroHub):
         }
 
     async def test_alarm(self, device_id: int) -> None:
+        """Start a test of the alarm of a device."""
         self._action(device_id, "test_action")
 
     async def silence_alarm(self, device_id: int) -> None:
+        """Silence the alarm of a device."""
         self._action(device_id, "mute_action")
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
+        """Call the listener on updates, return a remove function."""
+
         def _update(device_id: int, device: SubDevice, source: UpdateSource) -> None:
             if (data := device_data(device)) is not None:
                 listener(device_id, data)

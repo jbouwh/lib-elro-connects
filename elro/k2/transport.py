@@ -45,11 +45,11 @@ broadcast is answered by hubs that are by definition not yet registered.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 import socket as _socket
-import weakref
-from collections.abc import Callable
 from typing import Any
+import weakref
 
 from elro.k2.protocol import (
     PLAINTEXT_MARKER,
@@ -130,7 +130,7 @@ class _SharedSocket(asyncio.DatagramProtocol):
             # Python 3.14+.  Needed for the discovery broadcast.
             sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
             sock.setblocking(False)
-            sock.bind(("0.0.0.0", UDP_PORT))
+            sock.bind(("0.0.0.0", UDP_PORT))  # noqa: S104, for broadcasts
             self._closing = False
             await loop.create_datagram_endpoint(lambda: self, sock=sock)
         except BaseException:
@@ -145,7 +145,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
             _LOGGER.warning(
                 "A gateway named %r is already receiving on port %d; the new "
                 "registration replaces it",
-                device_name, UDP_PORT,
+                device_name,
+                UDP_PORT,
             )
         self._listeners[device_name] = listener
 
@@ -186,7 +187,9 @@ class _SharedSocket(asyncio.DatagramProtocol):
             # straight from the log.
             _LOGGER.debug(
                 "Undecodable %d-byte datagram from %s: %r",
-                len(data), addr[0], text[:200],
+                len(data),
+                addr[0],
+                text[:200],
             )
             return
         self.dispatch(obj, addr[0])
@@ -226,7 +229,9 @@ class _SharedSocket(asyncio.DatagramProtocol):
                 # not ask is exactly the cross-talk this routing exists to stop.
                 _LOGGER.debug(
                     "Dropping frame from %s for unknown devID %r (registered: %s)",
-                    source_ip, dev_id, ", ".join(sorted(self._listeners)) or "none",
+                    source_ip,
+                    dev_id,
+                    ", ".join(sorted(self._listeners)) or "none",
                 )
             return
 
@@ -238,7 +243,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
             _LOGGER.debug(
                 "Dropping frame from %s with no devID; %d gateways are registered "
                 "so there is no way to tell which one it belongs to",
-                source_ip, len(self._listeners),
+                source_ip,
+                len(self._listeners),
             )
 
     # ── sending ───────────────────────────────────────────────────────────────
@@ -266,15 +272,18 @@ class K2Transport:
         listener: Listener,
         device_name: str | None,
     ) -> None:
+        """Initialize the handle."""
         self._shared = shared
         self._listener = listener
         self._device_name = device_name
         self._closed = False
 
     def sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
+        """Send a packet over the shared socket."""
         self._shared.sendto(payload, addr)
 
     def close(self) -> None:
+        """Unregister this user and release the socket."""
         if self._closed:
             return
         self._closed = True

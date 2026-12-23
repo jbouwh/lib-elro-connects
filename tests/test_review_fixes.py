@@ -8,8 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from elro.k1.hub import K1Hub
-from elro.k2 import gateway as gateway_mod
-from elro.k2 import transport as transport_mod
+from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.gateway import K2Gateway
 from elro.k2.hub import device_data
 from elro.k2.models import AlarmState
@@ -150,7 +149,10 @@ def test_only_the_padding_is_stripped_from_names(padded, name):
 async def test_k1_names_of_unreported_devices_are_ignored():
     hub = K1Hub("192.0.2.1", "ST_1234567890ab")
     hub.api.async_process_command = AsyncMock(
-        side_effect=[{1: {"device_type": "CO_ALARM"}}, {1: {"name": "a"}, 2: {"name": "b"}}]
+        side_effect=[
+            {1: {"device_type": "CO_ALARM"}},
+            {1: {"name": "a"}, 2: {"name": "b"}},
+        ]
     )
     assert await hub.get_devices() == {1: {"device_type": "CO_ALARM", "name": "a"}}
 

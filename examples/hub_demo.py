@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import logging
 from datetime import datetime
+import logging
 
 from elro.hub import DeviceData, ElroHub, HubError
 

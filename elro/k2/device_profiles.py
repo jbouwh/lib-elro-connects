@@ -13,11 +13,20 @@ from elro.k2.models import DeviceCapability, DeviceProfile
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
-def _bs(key: str, device_class: str, label: str) -> DeviceCapability:
-    return DeviceCapability(key=key, entity_type="binary_sensor", device_class=device_class, label=label)
 
-def _sensor(key: str, device_class: str, label: str, unit: str | None = None) -> DeviceCapability:
-    return DeviceCapability(key=key, entity_type="sensor", device_class=device_class, label=label, unit=unit)
+def _bs(key: str, device_class: str, label: str) -> DeviceCapability:
+    return DeviceCapability(
+        key=key, entity_type="binary_sensor", device_class=device_class, label=label
+    )
+
+
+def _sensor(
+    key: str, device_class: str, label: str, unit: str | None = None
+) -> DeviceCapability:
+    return DeviceCapability(
+        key=key, entity_type="sensor", device_class=device_class, label=label, unit=unit
+    )
+
 
 def _profile(
     name: str,
@@ -31,7 +40,14 @@ def _profile(
     # Standard alarm devices always use "50000000" to silence.
     # Pass mute explicitly only when the device needs a different payload.
     resolved_mute = mute if (mute is not None or test is None) else "50000000"
-    return DeviceProfile(name=name, model_hints=models, capabilities=caps, test_action=test, mute_action=resolved_mute, mains_powered=mains)
+    return DeviceProfile(
+        name=name,
+        model_hints=models,
+        capabilities=caps,
+        test_action=test,
+        mute_action=resolved_mute,
+        mains_powered=mains,
+    )
 
 
 # ── universal capabilities ────────────────────────────────────────────────────
@@ -73,8 +89,12 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     "009": _profile("Smoke Alarm", ("GS530D variant",), (_SMOKE,), "BB000000"),
     "00F": _profile("Smoke Alarm", ("GS530D variant",), (_SMOKE,), "BB000000"),
     "005": _profile("Photoelectric Smoke Alarm", ("GS559A",), (_SMOKE,), "17000000"),
-    "00D": _profile("Photoelectric Smoke Alarm", ("GS559A variant",), (_SMOKE,), "17000000"),
-    "013": _profile("Photoelectric Smoke Alarm", ("GS559A variant",), (_SMOKE,), "17000000"),
+    "00D": _profile(
+        "Photoelectric Smoke Alarm", ("GS559A variant",), (_SMOKE,), "17000000"
+    ),
+    "013": _profile(
+        "Photoelectric Smoke Alarm", ("GS559A variant",), (_SMOKE,), "17000000"
+    ),
     "01A": _profile("Photoelectric Smoke Alarm", ("GS592A",), (_SMOKE,), "02FFFFFF"),
     "025": _profile("Smoke Alarm", ("GS556 family",), (_SMOKE,), "BB000000"),
     # ── CO ───────────────────────────────────────────────────────────────────
@@ -101,64 +121,86 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     "00C": _profile("Water Alarm", ("GS156 variant",), (_MOISTURE,), "BB000000"),
     "012": _profile("Water Alarm", ("GS156 variant",), (_MOISTURE,), "BB000000"),
     # ── CO2 / temp / humidity ────────────────────────────────────────────────
-    "018": _profile("CO2/Temperature/Humidity Detector", ("GS241A",), (
-        _sensor("co2", "carbon_dioxide", "CO2", "ppm"),
-        _sensor("temperature", "temperature", "Temperature", "°C"),
-        _sensor("humidity", "humidity", "Humidity", "%"),
-    ), "02BB0000", "02500000", mains=True),
+    "018": _profile(
+        "CO2/Temperature/Humidity Detector",
+        ("GS241A",),
+        (
+            _sensor("co2", "carbon_dioxide", "CO2", "ppm"),
+            _sensor("temperature", "temperature", "Temperature", "°C"),
+            _sensor("humidity", "humidity", "Humidity", "%"),
+        ),
+        "02BB0000",
+        "02500000",
+        mains=True,
+    ),
     # ── PIR ──────────────────────────────────────────────────────────────────
-    "01":  _profile("PIR Motion Sensor", (), (_MOTION,), None),
-    "02":  _profile("PIR Motion Sensor", (), (_MOTION,), None),
-    "03":  _profile("PIR Motion Sensor", (), (_MOTION,), None),
+    "01": _profile("PIR Motion Sensor", (), (_MOTION,), None),
+    "02": _profile("PIR Motion Sensor", (), (_MOTION,), None),
+    "03": _profile("PIR Motion Sensor", (), (_MOTION,), None),
     "109": _profile("PIR Motion Sensor", (), (_MOTION,), None),
     # ── door / contact ───────────────────────────────────────────────────────
-    "08":  _profile("Door/Contact Sensor", (), (_DOOR,), None),
-    "09":  _profile("Door/Contact Sensor", (), (_DOOR,), None),
-    "0A":  _profile("Door/Contact Sensor", (), (_DOOR,), None),
+    "08": _profile("Door/Contact Sensor", (), (_DOOR,), None),
+    "09": _profile("Door/Contact Sensor", (), (_DOOR,), None),
+    "0A": _profile("Door/Contact Sensor", (), (_DOOR,), None),
     "101": _profile("Door/Contact Sensor", (), (_DOOR,), None),
     "10A": _profile("Door/Contact Sensor", (), (_DOOR,), None),
     # ── temperature / humidity ───────────────────────────────────────────────
-    "102": _profile("Temperature/Humidity Checker", (), (
-        _sensor("temperature", "temperature", "Temperature", "°C"),
-        _sensor("humidity", "humidity", "Humidity", "%"),
-    ), None),
+    "102": _profile(
+        "Temperature/Humidity Checker",
+        (),
+        (
+            _sensor("temperature", "temperature", "Temperature", "°C"),
+            _sensor("humidity", "humidity", "Humidity", "%"),
+        ),
+        None,
+    ),
     # ── sockets / lighting / control ─────────────────────────────────────────
-    "18":  _profile("Smart Socket", (), (), None, mains=True),
-    "19":  _profile("Smart Socket", (), (), None, mains=True),
+    "18": _profile("Smart Socket", (), (), None, mains=True),
+    "19": _profile("Smart Socket", (), (), None, mains=True),
     "214": _profile("Smart Socket", (), (), None, mains=True),
     "218": _profile("Smart Socket", (), (), None, mains=True),
-    "1A":  _profile("Lighting Module", (), (), None, mains=True),
-    "1B":  _profile("Lighting Module", (), (), None, mains=True),
+    "1A": _profile("Lighting Module", (), (), None, mains=True),
+    "1B": _profile("Lighting Module", (), (), None, mains=True),
     "216": _profile("Lighting Module", (), (), None, mains=True),
-    "1C":  _profile("Radiator Thermostat", (), (_VALVE_OPEN, _SETPOINT, _WINDOW_OPEN_DETECTED, _TRV_TEMPERATURE, _TRV_MODE), None),
-    "215": _profile("Radiator Thermostat", ("GS361",), (_VALVE_OPEN, _SETPOINT, _WINDOW_OPEN_DETECTED, _TRV_TEMPERATURE, _TRV_MODE), None),
+    "1C": _profile(
+        "Radiator Thermostat",
+        (),
+        (_VALVE_OPEN, _SETPOINT, _WINDOW_OPEN_DETECTED, _TRV_TEMPERATURE, _TRV_MODE),
+        None,
+    ),
+    "215": _profile(
+        "Radiator Thermostat",
+        ("GS361",),
+        (_VALVE_OPEN, _SETPOINT, _WINDOW_OPEN_DETECTED, _TRV_TEMPERATURE, _TRV_MODE),
+        None,
+    ),
     # ── siren ────────────────────────────────────────────────────────────────
     "20E": _profile("Outdoor Siren", ("GS380D", "GS380A"), (), "51000000", mains=True),
     # ── vibration / flash ────────────────────────────────────────────────────
-    "28":  _profile("Flash/Vibration Alarm", (), (_VIBRATION,), None),
+    "28": _profile("Flash/Vibration Alarm", (), (_VIBRATION,), None),
     "212": _profile("Flash/Vibration Alarm", (), (_VIBRATION,), None),
     # ── SOS / buttons / scene ────────────────────────────────────────────────
     "211": _profile("SOS Button", (), (), None),
-    "0F":  _profile("Button", (), (), None),
-    "11":  _profile("Button", (), (), None),
+    "0F": _profile("Button", (), (), None),
+    "11": _profile("Button", (), (), None),
     "301": _profile("Button", (), (), None),
-    "0C":  _profile("Scene Switch", (), (), None),
+    "0C": _profile("Scene Switch", (), (), None),
     "305": _profile("Scene Switch", (), (), None),
     # ── door lock ────────────────────────────────────────────────────────────
-    "12":  _profile("Door Lock", (), (), None),
-    "13":  _profile("Door Lock", (), (), None),
+    "12": _profile("Door Lock", (), (), None),
+    "13": _profile("Door Lock", (), (), None),
     "213": _profile("Door Lock", (), (), None),
     # ── manipulator / valve ──────────────────────────────────────────────────
-    "2B":  _profile("Manipulator", (), (), None, mains=True),
-    "2C":  _profile("Manipulator", (), (), None, mains=True),
+    "2B": _profile("Manipulator", (), (), None, mains=True),
+    "2C": _profile("Manipulator", (), (), None, mains=True),
     "208": _profile("Manipulator", (), (), None, mains=True),
-    "29":  _profile("Solenoid Valve", (), (), None, mains=True),
-    "2A":  _profile("Solenoid Valve", (), (), None, mains=True),
+    "29": _profile("Solenoid Valve", (), (), None, mains=True),
+    "2A": _profile("Solenoid Valve", (), (), None, mains=True),
     "217": _profile("Solenoid Valve", (), (), None, mains=True),
     # ── repeater ─────────────────────────────────────────────────────────────
     "401": _profile("Repeater", (), (), None),
     # ── test / reminder ──────────────────────────────────────────────────────
-    "2D":  _profile("Test/Reminder", (), (), None),
+    "2D": _profile("Test/Reminder", (), (), None),
 }
 
 UNKNOWN_PROFILE = DeviceProfile(
@@ -171,4 +213,5 @@ UNKNOWN_PROFILE = DeviceProfile(
 
 
 def get_profile(device_type: str) -> DeviceProfile:
+    """Return the profile of a device type."""
     return DEVICE_PROFILES.get(device_type.upper(), UNKNOWN_PROFILE)

@@ -4,3 +4,97 @@ requires = [
     "wheel"
 ]
 build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+target-version = "py312"
+required-version = ">=0.17.0"
+
+[tool.ruff.lint]
+select = [
+    "A001", # Variable {name} is shadowing a Python builtin
+    "ASYNC", # flake8-async
+    "B", # flake8-bugbear
+    "BLE", # flake8-blind-except
+    "C4", # flake8-comprehensions
+    "D", # pydocstyle
+    "E", # pycodestyle errors
+    "F", # pyflakes
+    "FLY", # flynt
+    "G", # flake8-logging-format
+    "I", # isort
+    "INP", # flake8-no-pep420
+    "LOG", # flake8-logging
+    "N", # pep8-naming
+    "PERF", # Perflint
+    "PGH", # pygrep-hooks
+    "PIE", # flake8-pie
+    "PL", # pylint
+    "PT", # flake8-pytest-style
+    "RET", # flake8-return
+    "RSE", # flake8-raise
+    "RUF", # ruff specific
+    "S", # flake8-bandit
+    "SIM", # flake8-simplify
+    "SLOT", # flake8-slots
+    "T20", # flake8-print
+    "TID", # flake8-tidy-imports
+    "TRY", # tryceratops
+    "UP", # pyupgrade
+    "W", # pycodestyle warnings
+]
+ignore = [
+    "ASYNC109", # public API functions take a timeout argument
+    "D202", # No blank lines allowed after function docstring
+    "D203", # 1 blank line required before class docstring
+    "D212", # Multi-line docstring summary should start at the first line
+    "D213", # Multi-line docstring summary should start at the second line
+    "D406", # Section name should end with a newline
+    "D407", # Section name underlining
+    "E501", # line too long, handled by the formatter
+    "E731", # do not assign a lambda expression, use a def
+    "N818", # Exception name should be named with an Error suffix
+    "PLC0415", # `import` should be at the top-level of a file
+    "PLC1901", # Comparison to empty string, too opinionated
+    "PLR0911", # Too many return statements
+    "PLR0912", # Too many branches
+    "PLR0913", # Too many arguments
+    "PLR0915", # Too many statements
+    "PLR0917", # Too many positional arguments
+    "PLR2004", # Magic value used in comparison
+    "PT011", # pytest.raises too broad
+    "PT018", # Assertion should be broken down into multiple parts
+    "RUF012", # Mutable class attributes should be annotated with typing.ClassVar
+    "S101", # Use of assert detected, used in tests
+    "SIM103", # Return the condition directly, can be less readable
+    "SIM108", # Use ternary operator, can be less readable
+    "TRY003", # Avoid specifying long messages outside the exception class
+    "TRY400", # Use `logging.exception` instead of `logging.error`
+    # Conflicts with the formatter
+    "ISC001",
+    "W191",
+]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+known-first-party = [
+    "elro",
+    "tests",
+]
+combine-as-imports = true
+split-on-trailing-comma = false
+
+[tool.ruff.lint.per-file-ignores]
+"elro/k2/__main__.py" = [
+    "T201", # command line tool
+]
+"examples/*" = [
+    "T201", # the examples print their results
+]
+"tests/**" = [
+    "D", # docstrings are not required in tests
+    "S", # bandit checks do not apply to test code
+    "T201", # tests may print for debugging
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25

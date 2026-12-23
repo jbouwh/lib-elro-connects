@@ -32,11 +32,7 @@ import pytest
 
 from elro.k2 import gateway as gateway_mod
 from elro.k2.gateway import K2Gateway
-from elro.k2.protocol import (
-    build_activation,
-    decode_plain_message,
-    decrypt_message,
-)
+from elro.k2.protocol import build_activation, decode_plain_message, decrypt_message
 
 DEVICE = "ST_1234567890"
 IP = "192.168.1.50"
@@ -58,7 +54,7 @@ def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(gateway_mod, "_ACTIVATION_TIMEOUT", 0.2)
     monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.2)
     monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.05)
-    yield
+    return
 
 
 class _FakeHub:
@@ -123,7 +119,9 @@ class _FakeHub:
         )
 
     def app_send_codes(self) -> list[int]:
-        return [f["msg"]["CMD_CODE"] for f in self.sent if f.get("action") == "APP_SEND"]
+        return [
+            f["msg"]["CMD_CODE"] for f in self.sent if f.get("action") == "APP_SEND"
+        ]
 
 
 class _SilentHub(_FakeHub):
@@ -149,6 +147,7 @@ def _fire_and_forget_activation(gw: K2Gateway) -> None:
 
 
 # -- the gate ------------------------------------------------------------------
+
 
 async def test_activate_waits_for_the_ack_before_returning() -> None:
     """activate() must not return until the hub has actually armed."""
@@ -209,6 +208,7 @@ async def test_node_ack_is_routed() -> None:
 
 
 # -- degradation ---------------------------------------------------------------
+
 
 async def test_activation_retries_then_gives_up_without_hanging() -> None:
     """An unreachable hub must fail fast rather than block setup forever."""
