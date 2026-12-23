@@ -1427,16 +1427,21 @@ class K2Gateway:
     def _on_sync_response(self, obj: dict[str, Any]) -> None:
         devices = parse_sync_response(obj)
         self._sync_buffer.update(devices)
+        # The hub also sends these records on its own.  Without a sync that
+        # collects them they are news, which only the callbacks report.
+        collecting = self._sync_lock.locked() and self._sync_stamp is not None
+        source = UpdateSource.POLL if collecting else UpdateSource.PUSH
         _LOGGER.debug(
-            "Sync response received: %d device records in this packet source=POLL",
+            "Status records received: %d in this packet source=%s",
             len(devices),
+            source.name,
         )
         for sub_id, record in devices.items():
             # A 14-char sync record reports only signal/battery/alarm; without
             # this the periodic re-sync would wipe measurements and nicknames.
             device = self._store(record, self._sync_stamp)
             for cb in self._callbacks:
-                cb(sub_id, device, UpdateSource.POLL)
+                cb(sub_id, device, source)
 
     def _on_gateway_info(self, obj: dict[str, Any], source_ip: str) -> None:
         info = parse_gateway_info(obj)

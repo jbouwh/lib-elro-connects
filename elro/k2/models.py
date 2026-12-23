@@ -11,7 +11,7 @@ from enum import Enum, auto
 class UpdateSource(Enum):
     """What caused a device update."""
 
-    PUSH = auto()  # CMD_CODE 19 arrived unsolicited from the gateway
+    PUSH = auto()  # CMD_CODE 19, or 55/56 without a request, from the gateway
     POLL = auto()  # CMD_CODE 55/56 arrived in response to our CMD_CODE 54
     PAIRED = auto()  # CMD_CODE 62 — a sub-device just joined during pairing
 
