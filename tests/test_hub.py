@@ -122,3 +122,28 @@ async def test_k2_listener_gets_status_records_nobody_asked_for(monkeypatch):
         await sync
     hub.gateway._on_sync_response(frame)
     assert updates == [1, 1]
+
+
+async def test_k2_listener_gets_late_records_while_a_new_sync_waits(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SYNC_RETRY_AFTER", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.05)
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    hub.gateway._send = lambda message: None
+    hub.gateway._activated = True
+    updates = []
+    hub.add_listener(lambda device_id, data: updates.append(device_id))
+
+    first = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0.01)
+    # The second sync has not asked yet, so it will not return these records
+    hub.gateway._on_sync_response(
+        {"msg": {"CMD_CODE": 55, "data_str1": K2_RECORD, "data_str2": ""}}
+    )
+
+    assert updates == [1]
+    second.cancel()

@@ -219,6 +219,8 @@ class K2Gateway:
         # Since when a slot holds the device that is in it now
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
+        # Whether a sync is collecting status records, which it then returns
+        self._collecting = False
         # Until when records of an abandoned sync can still arrive
         self._abandoned_until: float = 0.0
         # The hub numbers its own frames, so a reply cannot be matched to its
@@ -427,6 +429,7 @@ class K2Gateway:
             try:
                 return await self._sync_devices()
             finally:
+                self._collecting = False
                 if self._sync_stamp is not None:
                     # Left early: the records can still arrive, and stay as old
                     # as their request
@@ -444,6 +447,7 @@ class K2Gateway:
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
         self._sync_stamp = next(self._stamps)
+        self._collecting = True
 
         crc = "00020000"
         tz = timezone_offset_code()
@@ -502,6 +506,7 @@ class K2Gateway:
         device_ids = list(self._sync_buffer)
         # Records that show up from here on are broadcasts, which are news
         self._sync_stamp = None
+        self._collecting = False
         _LOGGER.debug("Sync complete (source=POLL): %d devices", len(device_ids))
 
         # The universal 14-char sync records only carry signal + battery for
@@ -1429,8 +1434,7 @@ class K2Gateway:
         self._sync_buffer.update(devices)
         # The hub also sends these records on its own.  Without a sync that
         # collects them they are news, which only the callbacks report.
-        collecting = self._sync_lock.locked() and self._sync_stamp is not None
-        source = UpdateSource.POLL if collecting else UpdateSource.PUSH
+        source = UpdateSource.POLL if self._collecting else UpdateSource.PUSH
         _LOGGER.debug(
             "Status records received: %d in this packet source=%s",
             len(devices),
