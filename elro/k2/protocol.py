@@ -26,7 +26,7 @@ PLAINTEXT_MARKER: str = "_plaintext"
 
 
 def encrypt_message(text: str) -> bytes:
-    """Encrypt a message with the XOR scheme of the K2."""
+    """Obfuscate a message with the XOR scheme of the K2."""
     seed = random.randrange(256)  # noqa: S311, obfuscation only
     key = seed ^ XOR_CONST
     return bytes([seed]) + bytes(b ^ key for b in text.encode("utf-8"))
@@ -50,7 +50,7 @@ def decode_plain_message(packet: bytes) -> dict[str, Any] | None:
 
 
 def decrypt_message(packet: bytes) -> tuple[str, dict[str, Any] | None]:
-    """Decrypt a packet into its text and parsed JSON, if any."""
+    """Deobfuscate a packet into its text and parsed JSON, if any."""
     if not packet:
         return "", None
     key = packet[0] ^ XOR_CONST
