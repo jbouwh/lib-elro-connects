@@ -95,6 +95,3 @@ split-on-trailing-comma = false
     "S", # bandit checks do not apply to test code
     "T201", # tests may print for debugging
 ]
-
-[tool.ruff.lint.mccabe]
-max-complexity = 25
