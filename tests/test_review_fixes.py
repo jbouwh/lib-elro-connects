@@ -661,3 +661,50 @@ async def test_reply_from_before_a_rejoin_does_not_complete_the_query(monkeypatc
 
     gateway._on_sub_device_info(frame(66, "00010013", "045755"))
     assert (await query).alarm_state is AlarmState.ALARM
+
+
+async def test_late_reply_keeps_its_stamp_after_more_queries(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+    assert await gateway.get_sub_device_info(1) is None
+    assert await gateway.get_sub_device_info(1) is None
+
+    # The reply to the first query, sent before the alarm
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+
+@pytest.mark.parametrize("data_str1", ["00010018", "0001"])
+async def test_measurement_push_does_not_confirm_an_inherited_type(fast, data_str1):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway.get_sub_device_info = AsyncMock(return_value=None)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    # A CO2 detector took the slot, its join was missed
+    gateway._on_push_update(frame(19, data_str1, "0801F4"))
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+
+    assert (await task)[1].device_type == "018"
+
+
+async def test_lost_reply_about_the_replaced_device_is_skipped(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_add_sub_device(frame(62, "0001000401"))
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010004", "045755"))
+
+    assert (await query).alarm_state is AlarmState.ALARM
