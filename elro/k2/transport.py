@@ -75,6 +75,8 @@ class _SharedSocket(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self._transport: asyncio.DatagramTransport | None = None
         self._lock = asyncio.Lock()
+        # Calls of acquire that hold or wait for the lock
+        self._acquiring = 0
         self._listeners: dict[str, Listener] = {}
         self._sniffers: list[Listener] = []
         self._refs = 0
@@ -92,12 +94,17 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     async def acquire(self) -> None:
         """Take a reference, binding the socket if this is the first one."""
-        async with self._lock:
-            if self._transport is not None:
+        self._acquiring += 1
+        try:
+            async with self._lock:
+                if self._transport is None:
+                    await self._bind()
                 self._refs += 1
-                return
-            await self._bind()
-            self._refs += 1
+        finally:
+            self._acquiring -= 1
+            if not self._acquiring:
+                # A lock that was waited for keeps a reference to the event loop
+                self._lock = asyncio.Lock()
 
     def release(self) -> None:
         """Drop a reference, closing the socket once the last one goes."""
@@ -195,14 +202,12 @@ class _SharedSocket(asyncio.DatagramProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         if self._closing:
-            # Waiters hold the future themselves. Keeping it, or a lock that has
-            # been waited for, would keep the event loop alive.
+            # Waiters hold the future themselves, keeping it would keep the event
+            # loop alive
             closed, self._closed = self._closed, None
             if closed is not None and not closed.done():
                 # The socket is closed right after this callback returns
                 closed.set_result(None)
-            if not self._lock.locked():
-                self._lock = asyncio.Lock()
             return
         _LOGGER.warning("UDP connection lost: %s", exc)
         self._transport = None
