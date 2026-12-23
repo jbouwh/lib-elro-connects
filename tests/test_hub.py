@@ -1,14 +1,18 @@
 """Both hubs report devices in the same format."""
 
+import asyncio
+import dataclasses
 from unittest.mock import AsyncMock
 
 import pytest
 
 from elro.command import SILENCE_ALARM, TEST_ALARM, TEST_ALARM_ALT
-from elro.device import device_type_name
+from elro.device import STATE_OFFLINE, device_type_name
 from elro.hub import UnsupportedError
 from elro.k1.hub import K1Hub
+from elro.k2 import gateway as gateway_mod
 from elro.k2.hub import K2Hub, device_data
+from elro.k2.models import UpdateSource
 from elro.k2.parser import parse_status_record
 from elro.utils import get_device_states
 
@@ -60,3 +64,86 @@ async def test_k2_actions_come_from_the_device_profile():
         await hub.test_alarm(9)
     with pytest.raises(UnsupportedError):
         await hub.set_name(1, "Kitchen")
+
+
+K2_RECORD = "0100134064AAFF"
+
+
+def test_k2_offline_device_is_reported_as_offline():
+    device = dataclasses.replace(parse_status_record(K2_RECORD), raw_status="NULL")
+
+    data = device_data(device)
+
+    assert data["device_state"] == STATE_OFFLINE
+    assert "battery" not in data
+
+
+def test_k2_listener_ignores_poll_records():
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    device = parse_status_record(K2_RECORD)
+    updates = []
+    remove = hub.add_listener(lambda device_id, data: updates.append(device_id))
+
+    for source in UpdateSource:
+        for callback in hub.gateway._callbacks:
+            callback(device.sub_id, device, source)
+    remove()
+
+    assert updates == [device.sub_id] * (len(UpdateSource) - 1)
+    assert not hub.gateway._callbacks
+
+
+async def test_k2_listener_gets_status_records_nobody_asked_for(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SYNC_RETRY_AFTER", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.05)
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    hub.gateway._send = lambda message: None
+    hub.gateway._activated = True
+    hub.gateway.sync_device_names = AsyncMock(return_value={})
+    updates = []
+    hub.add_listener(lambda device_id, data: updates.append(device_id))
+    frame = {"msg": {"CMD_CODE": 55, "data_str1": K2_RECORD, "data_str2": ""}}
+
+    hub.gateway._on_sync_response(frame)
+    assert updates == [1]
+
+    # The records that answer a sync are returned by it
+    sync = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0)
+    hub.gateway._on_sync_response(frame)
+    assert list(await sync) == [1]
+    assert updates == [1]
+
+    # Nobody gets what a cancelled sync asked for, so report it
+    sync = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0)
+    sync.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sync
+    hub.gateway._on_sync_response(frame)
+    assert updates == [1, 1]
+
+
+async def test_k2_listener_gets_late_records_while_a_new_sync_waits(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SYNC_RETRY_AFTER", 0.01)
+    monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.05)
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    hub.gateway._send = lambda message: None
+    hub.gateway._activated = True
+    updates = []
+    hub.add_listener(lambda device_id, data: updates.append(device_id))
+
+    first = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second = asyncio.ensure_future(hub.gateway.sync_devices())
+    await asyncio.sleep(0.01)
+    # The second sync has not asked yet, so it will not return these records
+    hub.gateway._on_sync_response(
+        {"msg": {"CMD_CODE": 55, "data_str1": K2_RECORD, "data_str2": ""}}
+    )
+
+    assert updates == [1]
+    second.cancel()

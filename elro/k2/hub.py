@@ -11,6 +11,7 @@ from elro.device import (
     ATTR_HUMIDITY,
     ATTR_NAME,
     ATTR_TEMPERATURE,
+    STATE_OFFLINE,
     STATE_UNKNOWN,
     device_type_name,
 )
@@ -61,7 +62,8 @@ def device_data(device: SubDevice) -> DeviceData | None:
         )
     except ValueError:
         # The hub reports "NULL" for a device that is offline
-        data = {ATTR_DEVICE_STATE: STATE_UNKNOWN}
+        offline = device.raw_status == "NULL"
+        data = {ATTR_DEVICE_STATE: STATE_OFFLINE if offline else STATE_UNKNOWN}
     else:
         # The high bit of the battery byte is not part of the level
         data[ATTR_BATTERY_LEVEL] &= 0x7F
@@ -123,6 +125,9 @@ class K2Hub(ElroHub):
         """Call the listener on updates, return a remove function."""
 
         def _update(device_id: int, device: SubDevice, source: UpdateSource) -> None:
+            # Poll records are returned by get_devices, only report pushes
+            if source is UpdateSource.POLL:
+                return
             if (data := device_data(device)) is not None:
                 listener(device_id, data)
 

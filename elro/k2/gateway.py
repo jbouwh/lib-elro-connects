@@ -219,6 +219,8 @@ class K2Gateway:
         # Since when a slot holds the device that is in it now
         self._slot_since: dict[int, int] = {}
         self._sync_stamp: int | None = None
+        # Whether a sync is collecting status records, which it then returns
+        self._collecting = False
         # Until when records of an abandoned sync can still arrive
         self._abandoned_until: float = 0.0
         # The hub numbers its own frames, so a reply cannot be matched to its
@@ -427,6 +429,7 @@ class K2Gateway:
             try:
                 return await self._sync_devices()
             finally:
+                self._collecting = False
                 if self._sync_stamp is not None:
                     # Left early: the records can still arrive, and stay as old
                     # as their request
@@ -444,6 +447,7 @@ class K2Gateway:
     async def _sync_devices(self) -> dict[int, SubDevice]:
         self._sync_buffer = {}
         self._sync_stamp = next(self._stamps)
+        self._collecting = True
 
         crc = "00020000"
         tz = timezone_offset_code()
@@ -502,6 +506,7 @@ class K2Gateway:
         device_ids = list(self._sync_buffer)
         # Records that show up from here on are broadcasts, which are news
         self._sync_stamp = None
+        self._collecting = False
         _LOGGER.debug("Sync complete (source=POLL): %d devices", len(device_ids))
 
         # The universal 14-char sync records only carry signal + battery for
@@ -1427,16 +1432,20 @@ class K2Gateway:
     def _on_sync_response(self, obj: dict[str, Any]) -> None:
         devices = parse_sync_response(obj)
         self._sync_buffer.update(devices)
+        # The hub also sends these records on its own.  Without a sync that
+        # collects them they are news, which only the callbacks report.
+        source = UpdateSource.POLL if self._collecting else UpdateSource.PUSH
         _LOGGER.debug(
-            "Sync response received: %d device records in this packet source=POLL",
+            "Status records received: %d in this packet source=%s",
             len(devices),
+            source.name,
         )
         for sub_id, record in devices.items():
             # A 14-char sync record reports only signal/battery/alarm; without
             # this the periodic re-sync would wipe measurements and nicknames.
             device = self._store(record, self._sync_stamp)
             for cb in self._callbacks:
-                cb(sub_id, device, UpdateSource.POLL)
+                cb(sub_id, device, source)
 
     def _on_gateway_info(self, obj: dict[str, Any], source_ip: str) -> None:
         info = parse_gateway_info(obj)
