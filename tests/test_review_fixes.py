@@ -431,3 +431,69 @@ def test_loop_closed_right_after_close_is_not_kept(monkeypatch):
     gc.collect()
 
     assert reference() is None
+
+
+async def test_reply_to_the_retry_is_newer_than_a_push_before_it(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+    await asyncio.sleep(0.02)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].alarm_state is AlarmState.CLEAR
+
+
+async def test_broadcast_after_the_collection_is_news(fast):
+    gateway = make_gateway()
+
+    async def names():
+        gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+        gateway._on_sync_response(frame(55, SMOKE))
+        return {}
+
+    gateway.sync_device_names = names
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].alarm_state is AlarmState.CLEAR
+
+
+async def test_late_reply_of_a_timed_out_query_keeps_a_push(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+    assert await gateway.get_sub_device_info(1) is None
+    gateway._on_push_update(frame(19, "00010018", "0801F4"))
+
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010018", "0457AA0000D2040037080190000000"))
+
+    assert (await query).co2_ppm == 500
+
+
+async def test_short_reply_does_not_make_the_temperature_newer(fast, monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    old, new = "01021540575452", "01021540575456"
+    expected = parse_status_record(new).temperature_c
+    assert expected != parse_status_record(old).temperature_c
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, old))
+
+    sync = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(frame(66, "00010215", "045754"))
+    gateway._on_sync_response(frame(55, new))
+
+    await query
+    assert (await sync)[1].temperature_c == expected
