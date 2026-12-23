@@ -764,3 +764,23 @@ async def test_reply_about_another_type_leaves_the_query_open(monkeypatch):
     # Still waiting for the reply to the first query
     assert len(gateway._transport.sent) == 1
     query.cancel()
+
+
+async def test_older_retransmitted_reply_is_recognised():
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    for msg_id in (7, 8):
+        query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+        await asyncio.sleep(0)
+        gateway._on_sub_device_info(numbered(msg_id, "00010013", "0457AA"))
+        await query
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+
+    third = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    gateway._on_sub_device_info(numbered(7, "00010013", "0457AA"))
+    await asyncio.sleep(0.01)
+
+    assert not third.done()
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+    third.cancel()
