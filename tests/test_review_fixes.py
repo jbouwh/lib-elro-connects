@@ -384,7 +384,8 @@ async def test_query_response_does_not_undo_a_newer_sync(fast, reply):
     assert (await sync)[1].alarm_state is AlarmState.ALARM
 
 
-async def test_query_response_for_a_replaced_slot_is_ignored():
+async def test_query_response_for_a_replaced_slot_is_ignored(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.05)
     gateway = make_gateway()
     gateway._on_sync_response(frame(55, SMOKE))
     query = asyncio.ensure_future(gateway.get_sub_device_info(1))
@@ -394,9 +395,9 @@ async def test_query_response_for_a_replaced_slot_is_ignored():
     gateway._on_add_sub_device(frame(62, "0001000401"))
     gateway._on_sub_device_info(frame(66, "00010013", "045755"))
 
-    device = await query
-    assert device.device_type == "004"
-    assert device.alarm_state is AlarmState.CLEAR
+    assert await query is None
+    assert gateway.devices[1].device_type == "004"
+    assert gateway.devices[1].alarm_state is AlarmState.CLEAR
 
 
 async def test_one_query_at_a_time_per_slot():
@@ -497,3 +498,79 @@ async def test_short_reply_does_not_make_the_temperature_newer(fast, monkeypatch
 
     await query
     assert (await sync)[1].temperature_c == expected
+
+
+async def test_reply_about_another_type_does_not_complete_the_query(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, SMOKE))
+    assert await gateway.get_sub_device_info(1) is None
+    # A water alarm takes the slot, and alarms
+    gateway._on_add_sub_device(frame(62, "0001000401"))
+    gateway._on_push_update(frame(19, "00010004", ALARM_STATUS))
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    query = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    # The reply to the first query, about the smoke alarm that is gone
+    gateway._on_sub_device_info(frame(66, "00010013", "0457AA"))
+    await asyncio.sleep(0.01)
+    assert not query.done()
+    assert gateway.devices[1].alarm_state is AlarmState.ALARM
+
+    gateway._on_sub_device_info(frame(66, "00010004", "045755"))
+    assert (await query).device_type == "004"
+
+
+async def test_older_sync_record_cannot_change_the_type(fast):
+    gateway = make_gateway()
+    gateway._activated = True
+    gateway.sync_device_names = AsyncMock(return_value={})
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_push_update(frame(19, "00010013", ALARM_STATUS))
+    gateway._on_sync_response(frame(55, "0100044057AA55"))
+
+    device = (await task)[1]
+    assert device.device_type == "013"
+    assert device.alarm_state is AlarmState.ALARM
+
+
+async def test_each_late_reply_is_dated_to_its_own_query(monkeypatch):
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 0.01)
+    gateway = make_gateway()
+    gateway._on_sync_response(frame(55, "0100184057AA55"))
+    reply = frame(66, "00010018", "0457AA0000D2040037080190000000")
+    assert await gateway.get_sub_device_info(1) is None
+
+    monkeypatch.setattr(gateway_mod, "_SUB_INFO_TIMEOUT", 1)
+    second = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    # The late reply of the first query completes the second one
+    gateway._on_sub_device_info(reply)
+    await second
+    gateway._on_push_update(frame(19, "00010018", "0801F4"))
+
+    third = asyncio.ensure_future(gateway.get_sub_device_info(1))
+    await asyncio.sleep(0)
+    # The reply of the second query, sent before the push
+    gateway._on_sub_device_info(reply)
+
+    assert (await third).co2_ppm == 500
+
+
+async def test_name_is_not_given_to_a_same_type_device_that_joined(fast):
+    gateway = make_gateway()
+
+    async def names():
+        gateway._on_add_sub_device(frame(62, "0001001301"))
+        return {1: "Kitchen"}
+
+    gateway.sync_device_names = names
+    task = asyncio.ensure_future(gateway.sync_devices())
+    await asyncio.sleep(0)
+    gateway._on_sync_response(frame(55, SMOKE))
+
+    assert (await task)[1].nickname is None
