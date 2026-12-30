@@ -441,3 +441,28 @@ async def test_process_command_socket_error(mock_k1_connector):
         await mock_k1_connector.async_process_command(GET_DEVICE_NAMES)
     assert not mock_k1_connector._lock.locked()
     assert mock_k1_connector.api_key is None
+
+
+async def test_reconnect_closes_previous_transport():
+    """Test the previous socket is closed when reconnecting after a timeout."""
+    loop = asyncio.get_running_loop()
+    # A hub that never answers
+    hub, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+    )
+    k1 = K1("127.0.0.1", "ST_deadbeef0000", hub.get_extra_info("sockname")[1])
+    transports = []
+    try:
+        with patch("elro.k1.api.TIME_OUT", 0.01):
+            for _ in range(3):
+                with pytest.raises(K1.K1ConnectionError):
+                    await k1.async_process_command(GET_ALL_EQUIPMENT_STATUS)
+                transports.append(k1._transport)
+        assert [transport.is_closing() for transport in transports] == [
+            True,
+            True,
+            False,
+        ]
+    finally:
+        await k1.async_disconnect()
+        hub.close()

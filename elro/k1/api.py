@@ -118,6 +118,9 @@ class K1:
         payload = (CMD_CONNECT + self._k1_id).encode("utf-8")
         await self._lock.acquire()
         try:
+            if self._transport:
+                # Close the socket of a previous session that failed
+                self._transport.close()
             self._transport, self._protocol = await self._loop.create_datagram_endpoint(  # type: ignore[assignment]
                 lambda: K1UDPHandler(payload, on_conn_lost, datagram_data),
                 remote_addr=self._remoteaddress,
