@@ -100,11 +100,17 @@ A K1 reports its API key itself. If that key is missing or wrong, add
 have to be known, so you can use this to find out how a new device works. **A code
 can sound an alarm**, which is not silenced after it: use `silence` for that.
 
+On a K2, `silence` only works for a type of device that the library knows. For
+another one you can try `send DEVICE_ID 50`, which silences most alarms, but this
+might not work. Make sure that you can stop the alarm on the device itself before you
+try a code.
+
 | Code | Hub | Action |
 | -- | -- | -- |
 | `0101`, `0100` | K1 | Switch a socket on or off |
 | `17` | K1, K2 | Test a fire alarm, and some smoke alarms |
 | `BB` | K1, K2 | Test most other alarms |
+| `50` | K2 | Silence most alarms |
 
 ```bash
 # Switch socket 3 on, and show the frames
