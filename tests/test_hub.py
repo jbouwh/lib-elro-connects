@@ -73,8 +73,6 @@ async def test_k2_actions_come_from_the_device_profile():
     assert sent == [(1, "17000000"), (1, "50000000")]
     with pytest.raises(UnsupportedError):
         await hub.test_alarm(9)
-    with pytest.raises(UnsupportedError):
-        await hub.set_name(1, "Kitchen")
 
 
 async def k2_hub_with(*records):

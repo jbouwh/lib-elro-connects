@@ -14,8 +14,25 @@ from elro.k2.protocol import (
     build_app_send,
     build_discovery,
     decrypt_message,
+    device_name_code,
     encrypt_message,
 )
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        # The example of the K1 in protocol.md
+        ("Kitchen", "40404040404040404b69746368656e2493AE"),
+        ("Hall", "404040404040404040404048616c6c246690"),
+        # The K1 code has no checksum for these characters
+        ("\u53a8\u623f", "4040404040404040404040b3f8b7bf24"),
+    ],
+)
+def test_device_name_code(name: str, code: str) -> None:
+    result = device_name_code(name)
+    assert len(result) == 36
+    assert result.startswith(code)
 
 
 def test_encrypt_decrypt_roundtrip() -> None:

@@ -22,12 +22,13 @@ from elro.hub import (
     DeviceListener,
     ElroHub,
     HubConnectionError,
+    InvalidNameError,
     UnsupportedError,
     complete_code,
 )
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import SubDevice, UpdateSource
-from elro.utils import decode_device_status
+from elro.utils import decode_device_status, encode_name
 
 # Type codes of K2 devices that the K1 does not know
 K2_TYPES = {
@@ -192,6 +193,35 @@ class K2Hub(ElroHub):
         await self._confirm_session()
         self.gateway.send_device_action(device_id, code)
 
+    async def set_name(self, device_id: int, name: str) -> None:
+        """Change the name of a device.
+
+        This only sends the name, use get_names to read it back. Each error is a
+        HubError, also the InvalidNameError for a name that the hub cannot store.
+        """
+        # Before anything is sent, also to connect again
+        try:
+            encode_name(name)
+        except ValueError as err:
+            raise InvalidNameError(str(err)) from err
+        await self._confirm_session()
+        if device_id not in self.gateway.devices:
+            raise UnsupportedError(f"Unknown device {device_id}")
+        self.gateway.send_device_name(device_id, name)
+
+    async def get_names(self) -> dict[int, str]:
+        """Return the names that the hub sends now by device id.
+
+        A name can be missing: the hub does not send one for a device that was never
+        named, and it can leave out others.
+        """
+        await self._confirm_session()
+        names = await self.gateway.refresh_names()
+        # A request is dropped without an error if the connection was closed
+        # meanwhile, which would look like a hub without names
+        self._check_open()
+        return names
+
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
 
@@ -213,6 +243,10 @@ class K2Hub(ElroHub):
         await self._restore_connection()
         if not self.gateway.activated and not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        self._check_open()
+
+    def _check_open(self) -> None:
+        """Raise an error if the connection was closed."""
         if not self._in_use or self.gateway.connection_lost:
             raise HubConnectionError("The connection was closed")
 

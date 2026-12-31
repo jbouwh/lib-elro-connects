@@ -73,7 +73,7 @@ Disable the integration in Home Assistant while you use the tool:
 | `silence DEVICE_ID` | K1, K2 | Silence the alarm of a device |
 | `socket DEVICE_ID on\|off` | K1, K2 | Switch a socket. The state is read back from the hub up to 3 times, and the exit code is 1 if it does not report the new state |
 | `send DEVICE_ID CODE` | K1, K2 | Send a hex code to a device, see below |
-| `rename DEVICE_ID NAME` | K1 | Change the name of a device |
+| `rename DEVICE_ID NAME` | K1, K2 | Change the name of a device. On a K2 the name is read back from the hub, see below |
 | `discover` | K2 | Search for hubs |
 | `info` | K2 | Show information about the hub |
 | `pair` | K2 | Add a new device to the hub |
@@ -101,6 +101,20 @@ A K1 reports its API key itself. If that key is missing or wrong, add
 On a K1, `test` only sounded the device itself, at a low volume. With the test button
 on the device, all linked alarms sounded as well, at full volume in the end. This was
 seen with the fire alarms of one K1.
+
+### Change the name of a device
+
+A name has at most 15 bytes, see the limits [below](#use-the-library). Put it between
+quotes if it has a space. `rename` works for a K2 from version `0.7.0.0b4`:
+
+```bash
+python -m elro k2 rename 3 "Living room"
+```
+
+A K2 does not confirm a new name, so the tool asks the hub for its names up to 3
+times. It only reports that the device was renamed if the hub sends the new name.
+A K2 can leave out names, so if it sends no name for the device, renaming can still
+have worked: check it later with `devices`.
 
 ### Send a code to a device
 
@@ -189,7 +203,7 @@ asyncio.run(main())
 | `silence_alarm(device_id)` | K1, K2 | Silence the alarm of a device |
 | `set_socket(device_id, on)` | K1, K2 | Switch a socket |
 | `send_code(device_id, code)` | K1, K2 | Send a hex code of at most 8 digits to a device. It is not checked, and can sound an alarm |
-| `set_name(device_id, name)` | K1 | Change the name of a device, see the limits below |
+| `set_name(device_id, name)` | K1, K2 | Change the name of a device, see the limits below |
 | `add_listener(listener)` | K1, K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
 
 - `supports_push` is true if the hub reports changes. Keep calling
@@ -217,9 +231,15 @@ asyncio.run(main())
 - `set_socket()` works for a K2 from version `0.7.0.0b4`. The `device_value` of a
   socket is `on` or `off`: call `get_devices()` after `set_socket()` to see if the
   socket was switched.
-- A name on a K1 has at most 15 bytes in the GBK encoding, in which characters like
-  `é` take 2 bytes. It cannot have a `$`, start with `@`, or have characters above
-  U+00FF, such as Chinese ones. `set_name()` does not check this.
+- A name has at most 15 bytes in the GBK encoding, in which characters like `é` take
+  2 bytes. It cannot be empty, have a `$` or start with `@`. On a K1 it also cannot
+  have characters above U+00FF, such as Chinese ones. On a K2, `set_name()` raises an
+  `InvalidNameError` for a name that is not allowed, which is a `HubError` and a
+  `ValueError`. On a K1 it does not check the name.
+- `set_name()` works for a K2 from version `0.7.0.0b4`. Call `get_devices()` before
+  it, an unknown device raises `UnsupportedError`. It only sends the name:
+  `K2Hub.get_names()` returns the names that the hub sends after it. A name that is
+  missing there does not mean that renaming failed, as the hub can leave names out.
 - `K1Hub` has an optional `api_key`, for a hub that reports a wrong or no key.
 
 The shared code is in `elro/device.py`, `elro/utils.py` and `elro/hub.py`, the
@@ -263,7 +283,5 @@ of that hub for the test button of a smoke alarm. Not known yet is:
   state returns to `NORMAL` at the next call
 - if a socket can be switched with the codes of a K1, and reports its state in the
   same way
-
-Changing the name of a device is not supported on a K2.
 
 Test results are welcome, see [Share the output](#share-the-output).

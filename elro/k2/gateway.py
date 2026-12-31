@@ -70,6 +70,7 @@ from elro.k2.protocol import (
     build_activation,
     build_app_send,
     build_discovery,
+    device_name_code,
     encode_message,
     timezone_offset_code,
 )
@@ -552,16 +553,21 @@ class K2Gateway:
                 return_exceptions=True,
             )
 
-        slots = {sid: self._slot_since.get(sid) for sid in device_ids}
+        await self.refresh_names()
+
+        return {sid: self._devices[sid] for sid in device_ids}
+
+    async def refresh_names(self) -> dict[int, str]:
+        """Get the names like ``sync_device_names``, and store them in the devices."""
+        slots = {sid: self._slot_since.get(sid) for sid in self._devices}
         names = await self.sync_device_names()
         for sid, name in names.items():
             # A slot can be reused by another kind of device in the meantime
-            if sid in device_ids and self._slot_since.get(sid) == slots[sid]:
+            if sid in slots and self._slot_since.get(sid) == slots[sid]:
                 self._devices[sid] = dataclasses.replace(
                     self._devices[sid], nickname=name
                 )
-
-        return {sid: self._devices[sid] for sid in device_ids}
+        return names
 
     async def sync_device_names(self) -> dict[int, str]:
         """Send CMD_CODE 24 and collect the CMD_CODE 17 name responses.
@@ -722,6 +728,26 @@ class K2Gateway:
             )
         )
         _LOGGER.debug("Sent device action: sub_id=%d action=%s", sub_id, action)
+
+    def send_device_name(self, sub_id: int, name: str) -> None:
+        """Send CMD_CODE 5 to change the name of a sub-device.
+
+        Raises ValueError if the hub cannot store the name.
+
+        Fire-and-forget, like ``send_device_action``.  It is not known if the hub
+        answers this with a CMD_CODE 11 ACK, so ``_on_ack`` only logs it.  Read the
+        name back with ``sync_device_names``.
+        """
+        self._send(
+            build_app_send(
+                self._device_name,
+                self._next_msg_id(),
+                5,
+                rev_str1=f"{sub_id:04X}",
+                rev_str2=device_name_code(name),
+            )
+        )
+        _LOGGER.debug("Sent device name: sub_id=%d name=%r", sub_id, name)
 
     async def get_gateway_info(self) -> GatewayInfo | None:
         """Send CMD_CODE 12 and return the first CMD_CODE 13 response."""

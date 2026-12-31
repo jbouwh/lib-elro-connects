@@ -18,6 +18,8 @@ import json
 import random
 from typing import Any
 
+from elro.utils import crc_maker, encode_name
+
 UDP_PORT: int = 1025
 XOR_CONST: int = 0x23
 GATEWAY_PRODUCT_KEY: str = "a2AdG2E0EHL"
@@ -102,6 +104,18 @@ def build_app_send(
             },
         }
     )
+
+
+def device_name_code(name: str) -> str:
+    """Return the rev_str2 of a CMD_CODE 5 that renames a sub-device.
+
+    This is the name field of a CMD_CODE 17 record, with the CRC of its hex text
+    after it. The Android app of the vendor for the K1 sends a name like this. It is
+    not confirmed that a K2 wants the CRC: only change this function if it does not.
+    Raises ValueError if the hub cannot store the name.
+    """
+    field = encode_name(name)
+    return field + crc_maker(field)
 
 
 def build_ack(device_name: str, msg_id: int, ack_for_code: int = 11) -> str:

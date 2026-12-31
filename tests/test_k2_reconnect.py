@@ -1,12 +1,13 @@
 """Tests for a K2 hub that lost its socket, on local UDP ports."""
 
 import asyncio
+import contextlib
 import json
 
 import pytest
 import pytest_asyncio
 
-from elro.hub import HubConnectionError
+from elro.hub import HubConnectionError, HubError, InvalidNameError, UnsupportedError
 from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.hub import K2Hub
 from elro.k2.protocol import decrypt_message, encrypt_message
@@ -25,6 +26,8 @@ class FakeK2(asyncio.DatagramProtocol):
         # Called when the hub is activated
         self.on_ping = None
         self.actions = asyncio.Queue()
+        self.renames = asyncio.Queue()
+        self.names = {}
         self.pings = 0
 
     def connection_made(self, transport):
@@ -48,7 +51,14 @@ class FakeK2(asyncio.DatagramProtocol):
             self.actions.put_nowait(message["rev_str2"])
         elif message["CMD_CODE"] == 54:
             self.reply(addr, CMD_CODE=55, data_str1="0100134064AAFF", data_str2="")
+        elif message["CMD_CODE"] == 5:
+            assert message["rev_str3"] == ""
+            # Stored without the CRC, which is not in the answer to 24
+            self.names[message["rev_str1"]] = message["rev_str2"][:32]
+            self.renames.put_nowait((message["rev_str1"], message["rev_str2"]))
         elif message["CMD_CODE"] == 24:
+            for device_id, name in self.names.items():
+                self.reply(addr, CMD_CODE=17, data_str1="", data_str2=device_id + name)
             self.reply(addr, CMD_CODE=17, data_str1="", data_str2="NAME_OVER")
 
     def reply(self, addr, action="NODE_SEND", hub_id=HUB_ID, **message):
@@ -291,6 +301,96 @@ async def test_send_code(k2, hub):
     await hub.disconnect()
     with pytest.raises(HubConnectionError):
         await hub.send_code(1, "0101")
+
+
+async def test_set_name(k2, hub):
+    assert await hub.get_names() == {}
+    await hub.set_name(1, "Kitchen")
+    assert await asyncio.wait_for(k2.renames.get(), 2) == (
+        "0001",
+        "40404040404040404b69746368656e2493AE",
+    )
+    assert await hub.get_names() == {1: "Kitchen"}
+    assert (await hub.get_devices())[1]["name"] == "Kitchen"
+    await lose_socket()
+    await hub.set_name(1, "Hall")
+    await asyncio.wait_for(k2.renames.get(), 2)
+    await lose_socket()
+    assert await hub.get_names() == {1: "Hall"}
+
+
+async def test_set_name_sends_nothing_after_an_error(k2, hub):
+    pings = k2.pings
+    # A name that is not allowed is refused before connecting again
+    await lose_socket()
+    for name in ("", "a name that is too long", "\xe9" * 8, "a$b", "\U0001f525"):
+        with pytest.raises(InvalidNameError, match="The name") as error:
+            await hub.set_name(1, name)
+        # A program that only handles a HubError also handles this one
+        assert isinstance(error.value, HubError)
+    assert k2.pings == pings
+    with pytest.raises(UnsupportedError, match="Unknown device 9"):
+        await hub.set_name(9, "Kitchen")
+    # The hub handles the messages in order
+    await hub.get_names()
+    assert k2.renames.empty()
+    await hub.disconnect()
+    with pytest.raises(HubConnectionError):
+        await hub.set_name(1, "Kitchen")
+    with pytest.raises(HubConnectionError):
+        await hub.get_names()
+
+
+async def test_push_after_a_rename_has_the_new_name(k2, hub):
+    pushed = asyncio.Queue()
+    hub.add_listener(lambda device_id, data: pushed.put_nowait((device_id, data)))
+    await hub.set_name(1, "Kitchen")
+    await asyncio.wait_for(k2.renames.get(), 2)
+    await hub.get_names()
+    k2.on_ping = lambda addr: k2.reply(
+        addr, CMD_CODE=19, data_str1="00010013", data_str2="0464BB00"
+    )
+    await hub.gateway.activate()
+    device_id, data = await asyncio.wait_for(pushed.get(), 2)
+    assert (device_id, data["name"]) == (1, "Kitchen")
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_connection_closed_while_reading_the_names(
+    k2, hub, monkeypatch, lost, waiting
+):
+    monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.1)
+    k2.silent = True
+    # Another request for the names is busy, or none
+    async with hub.gateway._name_lock if waiting else contextlib.nullcontext():
+        names = asyncio.ensure_future(hub.get_names())
+        await asyncio.sleep(0.05)
+        await (lose_socket if lost else hub.disconnect)()
+    with pytest.raises(HubConnectionError, match="closed"):
+        await names
+
+
+@pytest.mark.parametrize(
+    ("stored", "name"),
+    [
+        # The hub ignores the command
+        ("404040404040404040404048616c6c24", "Hall"),
+        # It stores something else: with the CRC, without an end, or no hex
+        ("40404040404040404b69746368656e2493AE", None),
+        ("40404040404040404040404040404040", None),
+        ("not a name in hex, but 32 digits", None),
+    ],
+)
+async def test_devices_after_a_failed_rename(k2, hub, stored, name):
+    await hub.set_name(1, "Kitchen")
+    await asyncio.wait_for(k2.renames.get(), 2)
+    k2.names["0001"] = stored
+    device = (await hub.get_devices())[1]
+    assert device["device_state"] == "NORMAL"
+    assert device.get("name") == name
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
 
 
 async def test_socket_demo(k2, monkeypatch, capsys):

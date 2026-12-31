@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from dataclasses import replace
 import io
 import json
 import logging
@@ -462,7 +463,7 @@ def test_invalid_name(name):
 
 @pytest.mark.parametrize("name", ["15 characters !", "me@home", "caf\xe9"])
 def test_valid_name_is_stored_unchanged(name):
-    argv = {"device_name": tool.device_name(name)}
+    argv = {"device_name": tool.k1_device_name(name)}
     set_device_name(argv)
     assert get_string_from_ascii(argv["device_name"][:32]) == name
 
@@ -686,6 +687,88 @@ def test_k2_send(k2_gateway, device_id, capsys):
     assert f"Sending code 02bb0000 to device {device_id}" in output
     # The state after it
     assert "poll: 1 (-): FIRE_ALARM" in output
+
+
+@pytest.fixture
+def k2_rename(k2_gateway):
+    """Return the answers of a K2 to a request for its names, and the new names."""
+    answers = []
+
+    async def sync_device_names(self):
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    with (
+        patch.object(K2Gateway, "sync_device_names", sync_device_names),
+        patch.object(K2Gateway, "send_device_name") as rename,
+    ):
+        yield answers, rename
+
+
+NOT_REPORTED = "the hub did not report a name for device 1. This does not mean that"
+OLD_NAME = "device 1 was not renamed so far, the hub reports Hall"
+LOST = HubConnectionError("no answer")
+
+
+@pytest.mark.parametrize(
+    ("answers", "exit_code", "text"),
+    [
+        ([{1: "Kitchen"}], 0, "Device 1 was renamed, the hub reports Kitchen"),
+        # The hub can be slow, leave the name out or not answer
+        ([{1: "Hall"}, {}, {1: "Kitchen"}], 0, "Device 1 was renamed"),
+        ([LOST, {1: "Kitchen"}], 0, "Device 1 was renamed"),
+        ([{}, {2: "Kitchen"}, {}], 1, NOT_REPORTED),
+        ([LOST, LOST, LOST], 1, NOT_REPORTED),
+        ([{1: "Hall"}, {}, LOST], 1, OLD_NAME),
+    ],
+)
+def test_k2_rename(k2_rename, capsys, answers, exit_code, text):
+    k2_rename[0].extend(answers)
+    args = ["k2", "rename", "1", "Kitchen", *K2_ARGS, *FAST]
+    assert tool.main(args) == exit_code
+    k2_rename[1].assert_called_once_with(1, "Kitchen")
+    # Each answer was needed
+    assert not k2_rename[0]
+    output = capsys.readouterr().out
+    assert text in output
+    assert ("was renamed, the hub reports" in output) is (exit_code == 0)
+
+
+def test_k2_rename_of_a_type_without_shared_data(k2_rename):
+    k2_rename[0].append({2: "\u53a8\u623f"})
+    args = ["k2", "rename", "2", "\u53a8\u623f", *K2_ARGS, *FAST]
+    assert tool.main(args) == 0
+    k2_rename[1].assert_called_once_with(2, "\u53a8\u623f")
+
+
+def test_k2_rename_to_the_same_name(k2_rename, capsys):
+    named = {1: replace(parse_status_record("0100134064AAFF"), nickname="Hall")}
+    with (
+        patch.object(K2Gateway, "sync_devices", AsyncMock(return_value=named)),
+        patch.object(K2Gateway, "devices", named),
+    ):
+        assert tool.main(["k2", "rename", "1", "Hall", *K2_ARGS, *FAST]) == 0
+    k2_rename[1].assert_not_called()
+    assert "already has the name Hall" in capsys.readouterr().out
+
+
+def test_k2_rename_of_an_unknown_device(k2_rename, capsys):
+    assert tool.main(["k2", "rename", "9", "Hall", *K2_ARGS, *FAST]) == 1
+    k2_rename[1].assert_not_called()
+    assert "There is no device 9" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [("", "is empty"), ("a name that is too long", "has 23 bytes"), ("a$b", "a $")],
+)
+def test_k2_rename_to_an_invalid_name(k2_rename, capsys, name, error):
+    with pytest.raises(SystemExit):
+        tool.main(["k2", "rename", "1", name, *K2_ARGS])
+    k2_rename[1].assert_not_called()
+    assert error in capsys.readouterr().err
 
 
 def test_k2_device_without_an_alarm(k2_gateway, capsys):
