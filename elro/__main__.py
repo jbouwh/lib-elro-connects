@@ -27,7 +27,13 @@ import traceback
 from typing import Any
 
 from elro import __version__
-from elro.device import ATTR_DEVICE_STATE, ATTR_DEVICE_VALUE, SOCKET, STATES_OFFLINE
+from elro.device import (
+    ATTR_DEVICE_STATE,
+    ATTR_DEVICE_TYPE,
+    ATTR_DEVICE_VALUE,
+    SOCKET,
+    STATES_OFFLINE,
+)
 from elro.hub import DeviceData, ElroHub, HubError, UnsupportedError, complete_code
 from elro.k1 import api as k1_api
 from elro.k1.hub import K1Hub
@@ -398,7 +404,7 @@ class HubTester:
         await self.show_devices()
         if self._device()["device_type"] != SOCKET:
             raise ToolError(f"Device {device_id} is not a socket")
-        if self._has_value(state):
+        if self._is_socket(state):
             self.out(
                 f"Socket {device_id} is already {state}, so this does not show if"
                 " switching works"
@@ -409,17 +415,22 @@ class HubTester:
             # A poll that fails would leave the state from before the command
             self.devices = {}
             await self.follow(count=1)
-            if self._has_value(state):
+            if self._is_socket(state):
                 self.out(f"The hub reports that socket {device_id} is {state}")
                 return 0
         self.out(f"WARNING: the hub did not report that socket {device_id} is {state}")
         return 1
 
-    def _has_value(self, value: str) -> bool:
-        """Return if the device of the command is online and has this value."""
+    def _is_socket(self, value: str) -> bool:
+        """Return if the device of the command is an online socket with this value.
+
+        Another type of device can have taken its ID, with a value like that of a
+        socket.
+        """
         device = self.devices.get(self.args.device_id, {})
         return (
-            device.get(ATTR_DEVICE_VALUE) == value
+            device.get(ATTR_DEVICE_TYPE) == SOCKET
+            and device.get(ATTR_DEVICE_VALUE) == value
             and device.get(ATTR_DEVICE_STATE) not in STATES_OFFLINE
         )
 

@@ -393,6 +393,7 @@ SOCKET_ON = {2: {"device_type": "SOCKET", "device_state": "NORMAL"}}
 SOCKET_ON[2]["device_value"] = "on"
 SOCKET_OFF = {2: SOCKET_ON[2] | {"device_value": "off"}}
 SOCKET_LOST = {2: SOCKET_ON[2] | {"device_state": "OFFLINE"}}
+REPLACED = {2: SOCKET_ON[2] | {"device_type": "FIRE_ALARM"}}
 
 
 @pytest.mark.parametrize(
@@ -404,6 +405,8 @@ SOCKET_LOST = {2: SOCKET_ON[2] | {"device_state": "OFFLINE"}}
         ([SOCKET_OFF, SOCKET_OFF, SOCKET_OFF, SOCKET_OFF], 1),
         ([SOCKET_OFF, SOCKET_LOST, SOCKET_LOST, SOCKET_LOST], 1),
         ([SOCKET_OFF, {}, {}, {}], 1),
+        # Another device took the ID of the socket
+        ([SOCKET_OFF, *[REPLACED] * 3], 1),
         # The state from before the command does not count
         ([SOCKET_ON, *[HubConnectionError("timeout")] * 3], 1),
     ],
