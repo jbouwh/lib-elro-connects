@@ -17,7 +17,8 @@ def get_version(package):
 with open("README.md", encoding="utf-8") as fh:
     long_description = fh.read()
 
-install_requires = []
+# Used by elro.auth
+install_requires = ["aiohttp"]
 
 setup(
     name="lib-elro-connects",

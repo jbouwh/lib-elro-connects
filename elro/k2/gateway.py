@@ -261,6 +261,11 @@ class K2Gateway:
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    @property
+    def connection_lost(self) -> bool:
+        """Return if the socket was closed without a call to disconnect."""
+        return self._transport is not None and not self._transport.is_open
+
     async def connect(self) -> None:
         """Attach to the shared UDP socket and send the activation ping.
 
@@ -269,8 +274,13 @@ class K2Gateway:
         hub's devID and takes a reference, so port 1025 is bound exactly once no
         matter how many hubs are configured.
         """
+        if self.connection_lost:
+            await self.disconnect()
         if self._transport is not None:
             _LOGGER.debug("Gateway %s is already connected", self._device_name)
+            if not self._activated:
+                # Also while an update is waiting for its ACK
+                await self.activate()
             return
         transport = await open_transport(self._device_name, self._on_message)
         self._transport = transport
@@ -333,14 +343,20 @@ class K2Gateway:
         # the first arming is visible at INFO without the per-minute re-pings
         # spamming the log.
         was_activated = self._activated
-        framing = self._plaintext
+        # Unknown until the ACK, also if this is cancelled
+        self._activated = False
+        ping = build_activation(self._device_name)
 
         for attempt in range(1, _ACTIVATION_ATTEMPTS + 1):
             self._activation_ack = loop.create_future()
             started = loop.time()
-            # Every other attempt tries the other framing
-            self._plaintext = framing if attempt % 2 else not framing
-            self._send(build_activation(self._device_name))
+            # Every other attempt tries the other framing.  Only the ACK changes
+            # it for other commands: one that is sent meanwhile, or after this is
+            # cancelled, still has to be readable for the hub.
+            if attempt % 2:
+                self._send(ping)
+            else:
+                self._send_framed(ping, not self._plaintext)
             _LOGGER.debug(
                 "Sent activation ping to %s (attempt %d/%d)",
                 self._ip,
@@ -402,8 +418,6 @@ class K2Gateway:
             self._device_name,
             UDP_PORT,
         )
-        self._activated = False
-        self._plaintext = framing
         return False
 
     async def sync_devices(self) -> dict[int, SubDevice]:
@@ -1503,13 +1517,14 @@ class K2Gateway:
     # ── helpers ───────────────────────────────────────────────────────────────
 
     def _send(self, message: str) -> None:
+        self._send_framed(message, self._plaintext)
+
+    def _send_framed(self, message: str, plaintext: bool) -> None:
         if self._transport is None:
             _LOGGER.warning("Attempted to send before connect(); message dropped")
             return
         _LOGGER.debug("Sending to %s: %s", self._ip, message)
-        self._transport.sendto(
-            encode_message(message, self._plaintext), (self._ip, UDP_PORT)
-        )
+        self._transport.sendto(encode_message(message, plaintext), (self._ip, UDP_PORT))
 
     def _next_msg_id(self) -> int:
         self._msg_id = (self._msg_id + 1) % 1_000_000

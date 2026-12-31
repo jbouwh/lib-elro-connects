@@ -84,7 +84,7 @@ combine-as-imports = true
 split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
-"elro/k2/__main__.py" = [
+"elro/__main__.py" = [
     "T201", # command line tool
 ]
 "examples/*" = [

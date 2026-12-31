@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+import re
 from typing import Any
 
 DeviceData = dict[str, Any]
@@ -24,6 +25,13 @@ class HubConnectionError(HubError):
 
 class UnsupportedError(HubError):
     """The hub or device does not support the request."""
+
+
+def complete_code(code: str) -> str:
+    """Return a code for a device with all 8 digits."""
+    if not re.fullmatch("[0-9A-Fa-f]{1,8}", code):
+        raise ValueError("A code has 1 to 8 hex digits")
+    return code.ljust(8, "0")
 
 
 class ElroHub(ABC):
@@ -59,6 +67,14 @@ class ElroHub(ABC):
     async def set_name(self, device_id: int, name: str) -> None:
         """Change the name of a device."""
         raise UnsupportedError("Renaming is not supported by this hub")
+
+    async def send_code(self, device_id: int, code: str) -> None:
+        """Send a hex code of at most 8 digits to a device, zeros are added to it.
+
+        The code is not checked, and can sound an alarm. The device does not have to
+        be known.
+        """
+        raise UnsupportedError("Sending codes is not supported by this hub")
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Listen for pushed changes, returns a function to stop listening."""

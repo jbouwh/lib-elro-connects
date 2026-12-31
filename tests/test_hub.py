@@ -55,6 +55,9 @@ async def test_k1_test_alarm_depends_on_the_device_type():
 async def test_k2_actions_come_from_the_device_profile():
     hub = K2Hub("192.0.2.1", "ST_1234567890")
     sent = []
+    hub.gateway.connect = AsyncMock()
+    hub.gateway._activated = True
+    await hub.connect()
     hub.gateway.send_device_action = lambda *args: sent.append(args)
     hub.gateway._devices = {1: parse_status_record("0100134057AA00")}
     await hub.test_alarm(1)

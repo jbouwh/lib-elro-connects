@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from elro.device import ALARM_FIRE, ALARM_SMOKE, ATTR_DEVICE_TYPE
-from elro.hub import DeviceData, ElroHub, UnsupportedError
+from elro.hub import DeviceData, ElroHub, UnsupportedError, complete_code
 from elro.k1.api import K1
 from elro.k1.command import (
     GET_ALL_EQUIPMENT_STATUS,
@@ -14,6 +14,7 @@ from elro.k1.command import (
     SOCKET_ON,
     TEST_ALARM,
     TEST_ALARM_ALT,
+    CommandAttributes,
 )
 from elro.utils import update_state_data
 
@@ -73,3 +74,13 @@ class K1Hub(ElroHub):
         await self.api.async_process_command(
             SET_DEVICE_NAME, device_ID=device_id, device_name=name
         )
+
+    async def send_code(self, device_id: int, code: str) -> None:
+        """Send a hex code of at most 8 digits to a device."""
+        # Each code uses the same command
+        command = CommandAttributes(**TEST_ALARM)
+        command["additional_attributes"] = {
+            "device_ID": 0,
+            "device_status": complete_code(code),
+        }
+        await self.api.async_process_command(command, device_ID=device_id)

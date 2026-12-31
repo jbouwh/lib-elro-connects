@@ -92,6 +92,10 @@ class _SharedSocket(asyncio.DatagramProtocol):
     def is_open(self) -> bool:
         return self._transport is not None
 
+    @property
+    def transport(self) -> asyncio.DatagramTransport | None:
+        return self._transport
+
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
     async def acquire(self) -> None:
@@ -292,7 +296,21 @@ class K2Transport:
         self._shared = shared
         self._listener = listener
         self._device_name = device_name
+        self._transport = shared.transport
         self._closed = False
+
+    @property
+    def is_open(self) -> bool:
+        """Return if the socket this was opened on is still there.
+
+        After the OS closed it, another user can have opened a new one. The hub of
+        this user is not activated on that one.
+        """
+        return (
+            not self._closed
+            and self._transport is not None
+            and self._transport is self._shared.transport
+        )
 
     def sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
         """Send a packet over the shared socket."""

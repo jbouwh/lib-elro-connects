@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 
 from elro.device import (
@@ -21,6 +22,7 @@ from elro.hub import (
     ElroHub,
     HubConnectionError,
     UnsupportedError,
+    complete_code,
 )
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import SubDevice, UpdateSource
@@ -86,40 +88,82 @@ class K2Hub(ElroHub):
     def __init__(self, host: str, hub_id: str) -> None:
         """Initialize the hub."""
         self.gateway = K2Gateway(host, hub_id)
+        # Devices of the last update with a type that get_devices leaves out
+        self.unsupported_devices: dict[int, SubDevice] = {}
+        # From a successful connect until disconnect
+        self._in_use = False
+        self._connected = False
+        # A disconnect does not wait for a connect that is busy, but makes it fail
+        self._disconnects = 0
+        self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Connect to the hub."""
+        disconnects = self._disconnects
+        async with self._connect_lock:
+            await self._connect(disconnects)
+            self._in_use = True
+
+    async def _connect(self, disconnects: int) -> None:
+        self._connected = False
         try:
             await self.gateway.connect()
         except OSError as err:
             raise HubConnectionError(f"Cannot open UDP port 1025: {err}") from err
+        if disconnects != self._disconnects:
+            await self.gateway.disconnect()
+            raise HubConnectionError("Disconnected while connecting to the hub")
         if not self.gateway.activated:
             await self.gateway.disconnect()
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        self._connected = True
 
     async def disconnect(self) -> None:
         """Disconnect from the hub."""
+        self._in_use = False
+        self._disconnects += 1
         await self.gateway.disconnect()
 
+    async def _restore_connection(self) -> None:
+        """Connect again if the socket was lost, that drops messages silently."""
+        async with self._connect_lock:
+            if not self._in_use:
+                raise HubConnectionError("Not connected to the hub")
+            if self._connected and not self.gateway.connection_lost:
+                return
+            await self._connect(self._disconnects)
+
     async def get_devices(self) -> dict[int, DeviceData]:
-        # The activation also keeps the session alive
         """Return the devices by device id."""
+        await self._restore_connection()
+        # The activation also keeps the session alive
         if not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
-        devices = await self.gateway.sync_devices()
-        return {
-            device_id: data
-            for device_id, device in devices.items()
-            if (data := device_data(device)) is not None
-        }
+        devices: dict[int, DeviceData] = {}
+        unsupported: dict[int, SubDevice] = {}
+        for device_id, device in (await self.gateway.sync_devices()).items():
+            if (data := device_data(device)) is None:
+                unsupported[device_id] = device
+            else:
+                devices[device_id] = data
+        self.unsupported_devices = unsupported
+        return devices
 
     async def test_alarm(self, device_id: int) -> None:
         """Start a test of the alarm of a device."""
-        self._action(device_id, "test_action")
+        await self._action(device_id, "test_action")
 
     async def silence_alarm(self, device_id: int) -> None:
         """Silence the alarm of a device."""
-        self._action(device_id, "mute_action")
+        await self._action(device_id, "mute_action")
+
+    async def send_code(self, device_id: int, code: str) -> None:
+        """Send a hex code of at most 8 digits to a device."""
+        code = complete_code(code)
+        if not 0 <= device_id <= 0xFFFF:
+            raise ValueError("A device ID has at most two bytes")
+        await self._confirm_session()
+        self.gateway.send_device_action(device_id, code)
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
@@ -134,7 +178,20 @@ class K2Hub(ElroHub):
         self.gateway.add_update_callback(_update)
         return lambda: self.gateway.remove_update_callback(_update)
 
-    def _action(self, device_id: int, attribute: str) -> None:
+    async def _confirm_session(self) -> None:
+        """Raise an error if the hub would ignore a command.
+
+        Send the command right after this, without another await.
+        """
+        await self._restore_connection()
+        if not self.gateway.activated and not await self.gateway.activate():
+            raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        if not self._in_use or self.gateway.connection_lost:
+            raise HubConnectionError("The connection was closed")
+
+    async def _action(self, device_id: int, attribute: str) -> None:
+        await self._confirm_session()
+        # Looked up last, the device can be replaced while waiting for the hub
         device = self.gateway.devices.get(device_id)
         action = getattr(device.profile, attribute) if device else None
         if action is None:
