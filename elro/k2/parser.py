@@ -36,15 +36,25 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from typing import Any, NamedTuple
 
 from elro.k2.device_profiles import get_profile
-from elro.k2.models import AlarmState, GatewayInfo, SubDevice, ThermostatMode
+from elro.k2.models import (
+    AlarmState,
+    DeviceProfile,
+    GatewayInfo,
+    SubDevice,
+    ThermostatMode,
+)
 from elro.utils import decode_name
 
 _LOGGER = logging.getLogger(__name__)
 
 _SIGNAL_TABLE: dict[str, int] = {"00": 1, "01": 1, "02": 2, "03": 3, "04": 4}
+
+# Whole bytes, a missing character would shift the fields
+_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
 
 # Type codes that should never be deleted even when trailing status is 0000
 _NO_DELETE_TYPES = {"0025"}
@@ -60,10 +70,13 @@ def normalize_type(raw_type: str) -> str:
     return s[1:] if len(s) == 4 else s
 
 
-def decode_device_status(device_status: str) -> tuple[int, int, AlarmState]:
+def decode_device_status(
+    device_status: str, profile: DeviceProfile | None = None
+) -> tuple[int, int, AlarmState]:
     """Decode an 8-char deviceStatus hex string.
 
-    Returns (signal_bars, battery_pct, alarm_state).
+    Returns (signal_bars, battery_pct, alarm_state).  The state is only TEST if
+    the ``profile`` is of a device with an alarm that can be tested.
 
     Field layout (confirmed against live hardware, 2026-07-10):
       [0:2]  signal: "0" prefix + nibble A from sync record
@@ -85,6 +98,9 @@ def decode_device_status(device_status: str) -> tuple[int, int, AlarmState]:
     try:
         alarm = AlarmState(alarm_hex)
     except ValueError:
+        alarm = AlarmState.UNKNOWN
+    if alarm is AlarmState.TEST and (profile is None or profile.test_action is None):
+        # E.g. 23 °C from a temperature sensor, or the setpoint of a thermostat
         alarm = AlarmState.UNKNOWN
 
     return signal, battery, alarm
@@ -155,8 +171,8 @@ def parse_status_record(record: str) -> SubDevice | None:
 
     device_type = normalize_type(raw_type)
     device_status = "0" + record[6] + record[8:10] + record[10:14]
-    signal, battery, alarm = decode_device_status(device_status)
     profile = get_profile(device_type)
+    signal, battery, alarm = decode_device_status(device_status, profile)
 
     return _with_thermostat_status(
         SubDevice(
@@ -200,6 +216,59 @@ def parse_sync_response(obj: dict[str, Any]) -> dict[int, SubDevice]:
     return devices
 
 
+def _device_from_status(sub_id: int, raw_type: str, status: str) -> SubDevice:
+    """Return the device that a push with a status is about."""
+    device_type = normalize_type(raw_type)
+    profile = get_profile(device_type)
+    signal, battery, alarm = decode_device_status(status, profile)
+    return _with_thermostat_status(
+        SubDevice(
+            sub_id=sub_id,
+            raw_type=raw_type,
+            device_type=device_type,
+            profile=profile,
+            signal_bars=signal,
+            battery_pct=battery,
+            alarm_state=alarm,
+            raw_status=status,
+        )
+    )
+
+
+def parse_alarm_message(message: Any) -> SubDevice | None:
+    """Parse the ``alarmMessage`` of an event frame into a SubDevice.
+
+    Layout, confirmed with a GS198A-C hub and the test button of a smoke alarm:
+      [0:4]    "000C" in all frames seen, probably the number of bytes after it
+      [4:6]    event type: "AC" = scene, "BC" = reminder, else an event ("A1")
+      [6:10]   sub_id, 0 for an event of the gateway itself
+      [10:14]  raw device type
+      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed)
+      last 6   unknown, probably a checksum
+
+    Returns None for an event that is not about a sub-device, and raises
+    ValueError if the message cannot be decoded.
+    """
+    if not isinstance(message, str) or not _HEX_BYTES.fullmatch(message):
+        raise ValueError("not a string of hex bytes")
+    if len(message) < 6:
+        raise ValueError("too short")
+    if message[4:6].upper() in {"AC", "BC"}:
+        return None
+    if len(message) < 10:
+        raise ValueError("too short")
+    if (sub_id := int(message[6:10], 16)) == 0:
+        return None
+
+    raw_type = message[10:14]
+    end = 24 if raw_type.endswith("401") else 22
+    if len(message) < end:
+        raise ValueError("too short")
+    if raw_type.upper() == "FFFF":
+        raise ValueError("no device type")
+    return _device_from_status(sub_id, raw_type, message[14:end])
+
+
 def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
     """Parse a CMD_CODE 19 unsolicited push into a SubDevice.
 
@@ -239,15 +308,14 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
         return None
 
     raw_type = data_str1[4:8]
-    device_type = normalize_type(raw_type)
-    profile = get_profile(device_type)
 
     if data_str2.upper() == "NULL":
+        device_type = normalize_type(raw_type)
         return SubDevice(
             sub_id=sub_id,
             raw_type=raw_type,
             device_type=device_type,
-            profile=profile,
+            profile=get_profile(device_type),
             signal_bars=0,
             battery_pct=0,
             alarm_state=AlarmState.UNKNOWN,
@@ -255,19 +323,7 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
         )
 
     if len(data_str2) == 8:
-        signal, battery, alarm = decode_device_status(data_str2)
-        return _with_thermostat_status(
-            SubDevice(
-                sub_id=sub_id,
-                raw_type=raw_type,
-                device_type=device_type,
-                profile=profile,
-                signal_bars=signal,
-                battery_pct=battery,
-                alarm_state=alarm,
-                raw_status=data_str2,
-            )
-        )
+        return _device_from_status(sub_id, raw_type, data_str2)
 
     _LOGGER.debug(
         "CMD_CODE 19 sub_id=%d: unrecognised data_str2 length %d, value=%r",
@@ -459,7 +515,7 @@ def parse_sub_device_info_response(
 
     # The first 6 chars are signal/battery/alarm — decode_device_status
     # accepts any string of length ≥ 6, reading only the first 6 chars.
-    signal, battery, alarm = decode_device_status(data_str2[0:6])
+    signal, battery, alarm = decode_device_status(data_str2[0:6], profile)
 
     co2_ppm: int | None = existing.co2_ppm if existing else None
     temperature_c: float | None = existing.temperature_c if existing else None

@@ -39,6 +39,7 @@ class AlarmState(Enum):
     ALARM = "55"
     SILENCED = "50"
     ALERT = "BB"  # test/alert state — same hex prefix as the test action code
+    TEST = "17"  # test button of a smoke alarm (type 013)
     FAULT = "11"
     # Door/contact sensor open states: GS320 series sends A0 or 66 for "open"
     # in addition to the standard 55; all three map to is_on=True in HA.

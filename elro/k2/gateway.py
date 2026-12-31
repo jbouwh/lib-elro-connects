@@ -26,6 +26,11 @@ there are two distinct payload shapes:
 This split is confirmed in ``ReceiveHandler.uploadDeviceStatus``,
 which dispatches on ``len(data_str2)`` before doing anything else.
 
+## Alarm frames
+
+An alarm can also arrive in a frame with an ``alarmMessage`` and no CMD_CODE.
+``_on_alarm_message`` handles its status like that of an 8-char CMD_CODE 19 push.
+
 ## CMD_CODE 55/56 sync routing
 
 All device types use the same 14-char record layout in sync responses, so
@@ -43,6 +48,7 @@ import contextlib
 import dataclasses
 import itertools
 import logging
+import re
 import time
 from typing import Any
 
@@ -52,6 +58,7 @@ from elro.k2.parser import (
     decode_device_name,
     normalize_type,
     parse_add_sub_device,
+    parse_alarm_message,
     parse_gateway_info,
     parse_push_update,
     parse_sub_device_info_response,
@@ -979,13 +986,17 @@ class K2Gateway:
                 ack = build_ack(device_name, self._next_msg_id(), cmd_code or 11)
                 self._send(ack)
 
-        if "alarmMessage" in obj or (isinstance(msg, dict) and "alarmMessage" in msg):
-            # Not decoded yet, so make sure it does not go unnoticed
-            _LOGGER.warning(
-                "Alarm frame from %s is not supported yet, please report it: %s",
-                source_ip,
-                obj,
-            )
+        # Not a CMD_CODE of its own, the vendor app looks for it first as well
+        alarm_messages = [
+            container["alarmMessage"]
+            for container in (msg, obj)
+            if isinstance(container, dict)
+            and container.get("alarmMessage") not in (None, "")
+        ]
+        for message in alarm_messages:
+            self._on_alarm_message(message)
+        if alarm_messages and cmd_code is None:
+            return
 
         if cmd_code == 19:
             self._on_push_update(obj)
@@ -1043,13 +1054,47 @@ class K2Gateway:
 
         # An 8-char status push carries only signal/battery/alarm, so anything
         # accumulated out-of-band (CO2/TH measurements, nickname) must survive.
+        self._report_push(device)
+
+    def _on_alarm_message(self, message: Any) -> None:
+        """Handle an ``alarmMessage``, which holds the status of one device.
+
+        A repeated message is reported again: missing an alarm is worse than
+        reporting it twice.
+        """
+        try:
+            device = parse_alarm_message(message)
+        except ValueError as err:
+            # It can be an alarm, so make sure it does not go unnoticed.  People
+            # share this line, so leave out the ID, also without its prefix.
+            hub_id = re.escape(self._device_name.removeprefix("ST_"))
+            _LOGGER.warning(
+                "Cannot decode alarm message, please report it: %s (%s)",
+                re.sub(hub_id, "***", repr(message), flags=re.IGNORECASE),
+                err,
+            )
+            return
+        if device is None:
+            _LOGGER.info("Ignoring event that is not about a device: %s", message)
+            return
+        if device.raw_status[2:4] == "00":
+            # The vendor app ignores these, but that could hide an alarm
+            _LOGGER.warning(
+                "Alarm message without battery level, please report it: %s", message
+            )
+        self._report_push(device)
+
+    def _report_push(self, device: SubDevice) -> None:
+        """Store the status that a device pushed and report it."""
         device = self._store(device)
 
         _LOGGER.info(
-            "Push update received: sub_id=%d type=%s alarm=%s battery=%d%% signal=%d bars source=PUSH",
+            "Push update received: sub_id=%d type=%s alarm=%s status=%s "
+            "battery=%d%% signal=%d bars source=PUSH",
             device.sub_id,
             device.device_type,
             device.alarm_state.name,
+            device.raw_status,
             device.battery_pct,
             device.signal_bars,
         )
