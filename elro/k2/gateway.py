@@ -553,16 +553,21 @@ class K2Gateway:
                 return_exceptions=True,
             )
 
-        slots = {sid: self._slot_since.get(sid) for sid in device_ids}
+        await self.refresh_names()
+
+        return {sid: self._devices[sid] for sid in device_ids}
+
+    async def refresh_names(self) -> dict[int, str]:
+        """Get the names like ``sync_device_names``, and store them in the devices."""
+        slots = {sid: self._slot_since.get(sid) for sid in self._devices}
         names = await self.sync_device_names()
         for sid, name in names.items():
             # A slot can be reused by another kind of device in the meantime
-            if sid in device_ids and self._slot_since.get(sid) == slots[sid]:
+            if sid in slots and self._slot_since.get(sid) == slots[sid]:
                 self._devices[sid] = dataclasses.replace(
                     self._devices[sid], nickname=name
                 )
-
-        return {sid: self._devices[sid] for sid in device_ids}
+        return names
 
     async def sync_device_names(self) -> dict[int, str]:
         """Send CMD_CODE 24 and collect the CMD_CODE 17 name responses.

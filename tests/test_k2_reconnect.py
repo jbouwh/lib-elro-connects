@@ -1,6 +1,7 @@
 """Tests for a K2 hub that lost its socket, on local UDP ports."""
 
 import asyncio
+import contextlib
 import json
 
 import pytest
@@ -338,6 +339,36 @@ async def test_set_name_sends_nothing_after_an_error(k2, hub):
         await hub.set_name(1, "Kitchen")
     with pytest.raises(HubConnectionError):
         await hub.get_names()
+
+
+async def test_push_after_a_rename_has_the_new_name(k2, hub):
+    pushed = asyncio.Queue()
+    hub.add_listener(lambda device_id, data: pushed.put_nowait((device_id, data)))
+    await hub.set_name(1, "Kitchen")
+    await asyncio.wait_for(k2.renames.get(), 2)
+    await hub.get_names()
+    k2.on_ping = lambda addr: k2.reply(
+        addr, CMD_CODE=19, data_str1="00010013", data_str2="0464BB00"
+    )
+    await hub.gateway.activate()
+    device_id, data = await asyncio.wait_for(pushed.get(), 2)
+    assert (device_id, data["name"]) == (1, "Kitchen")
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_connection_closed_while_reading_the_names(
+    k2, hub, monkeypatch, lost, waiting
+):
+    monkeypatch.setattr(gateway_mod, "_NAME_IDLE_SECONDS", 0.1)
+    k2.silent = True
+    # Another request for the names is busy, or none
+    async with hub.gateway._name_lock if waiting else contextlib.nullcontext():
+        names = asyncio.ensure_future(hub.get_names())
+        await asyncio.sleep(0.05)
+        await (lose_socket if lost else hub.disconnect)()
+    with pytest.raises(HubConnectionError, match="closed"):
+        await names
 
 
 @pytest.mark.parametrize(

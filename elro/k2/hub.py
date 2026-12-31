@@ -189,7 +189,11 @@ class K2Hub(ElroHub):
         named, and it can leave out others.
         """
         await self._confirm_session()
-        return await self.gateway.sync_device_names()
+        names = await self.gateway.refresh_names()
+        # A request is dropped without an error if the connection was closed
+        # meanwhile, which would look like a hub without names
+        self._check_open()
+        return names
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
@@ -212,6 +216,10 @@ class K2Hub(ElroHub):
         await self._restore_connection()
         if not self.gateway.activated and not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        self._check_open()
+
+    def _check_open(self) -> None:
+        """Raise an error if the connection was closed."""
         if not self._in_use or self.gateway.connection_lost:
             raise HubConnectionError("The connection was closed")
 
