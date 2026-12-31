@@ -310,6 +310,14 @@ async def test_returned_state_is_not_reported_later(hub, k1, updates):
     assert states(updates) == [(3, STATE_CLOSED)]
 
 
+async def test_removed_device_that_is_added_again(hub, k1, updates):
+    """An alarm in the first answer about it is reported, also if it had one."""
+    alarm = [NORMAL[0], status(2, "04235500"), STATUS_END]
+    for k1.statuses in (alarm, [NORMAL[0], STATUS_END], alarm):
+        await hub.get_devices()
+    assert states(updates) == [(2, STATE_ALARM)] * 2
+
+
 async def test_removed_device_with_overlapping_requests(hub, k1):
     """The second request does not return a device that only the first one had."""
     k1.names = []

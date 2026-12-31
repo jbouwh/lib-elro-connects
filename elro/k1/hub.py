@@ -105,6 +105,9 @@ class K1Hub(ElroHub):
         )
         self._names = names
         self._devices = devices
+        # A device that is removed is a new one if it is added again
+        for device_id in self._last_reports.keys() - devices.keys():
+            del self._last_reports[device_id]
         self._first_reports.clear()
         return devices
 
