@@ -94,8 +94,24 @@ class K1:
         self._msg_id = 0
         self._api_key = api_key
 
+    def _close_session(self) -> None:
+        """Drop the session and close its socket, the lock must be held."""
+        if self._transport:
+            self._transport.close()
+        self._transport = None
+        self._protocol = None
+        self._session = {}
+
     async def async_connect(self) -> None:
         """Connect to the K1 hub."""
+        await self._lock.acquire()
+        try:
+            await self._async_connect_locked()
+        finally:
+            self._lock.release()
+
+    async def _async_connect_locked(self) -> None:
+        """Connect to the K1 hub, the lock must be held by the caller."""
 
         def _store_session(self, data: str) -> None:
             """Store the session details."""
@@ -116,10 +132,10 @@ class K1:
             self._loop.create_future(),
         )
         payload = (CMD_CONNECT + self._k1_id).encode("utf-8")
-        await self._lock.acquire()
+        connected = False
         try:
             if self._transport:
-                # Close the socket of a previous session that failed
+                # Close the socket of a session that is still open
                 self._transport.close()
             self._transport, self._protocol = await self._loop.create_datagram_endpoint(  # type: ignore[assignment]
                 lambda: K1UDPHandler(payload, on_conn_lost, datagram_data),
@@ -128,6 +144,7 @@ class K1:
             await asyncio.wait_for(datagram_data, TIME_OUT)
             if data := datagram_data.result():
                 _store_session(self, data[0].decode("utf-8"))
+                connected = True
                 return
             raise K1.K1ConnectionError(
                 "No data received, cannot connect to "
@@ -146,7 +163,10 @@ class K1:
                 f"with id {self._k1_id}: {exception}"
             ) from exception
         finally:
-            self._lock.release()
+            if not connected:
+                # Also when cancelled, nobody closes the socket if the caller
+                # does not try again
+                self._close_session()
 
     async def async_disconnect(self) -> None:
         """Disconnect from the K1 hub."""
@@ -205,10 +225,10 @@ class K1:
         **argv: int | str,
     ) -> dict[int, dict[str, Any]] | None:
         """Get device names."""
-        if not self._session:
-            await self.async_connect()
         await self._lock.acquire()
         try:
+            if not self._session:
+                await self._async_connect_locked()
             return await self._async_process_command_locked(attributes, **argv)
         finally:
             self._lock.release()
@@ -226,6 +246,7 @@ class K1:
             or not self._loop
             or ATTR_KEY not in self._session
         ):
+            self._close_session()
             raise K1.K1ConnectionError(
                 "Not connected to a K1 hub or incorrect API key."
             )
@@ -276,14 +297,14 @@ class K1:
                     self._transport.sendto(ACK_APP.encode("utf-8"))
                     break
         except (TimeoutError, ValueError, asyncio.CancelledError) as exception:
-            self._session = {}
+            self._close_session()
             raise K1.K1ConnectionError(
                 "Not received the expected result, cannot connect to "
                 f"hub {self._remoteaddress[0]} with id {self._k1_id}."
                 f" {exception.args}"
             ) from exception
         except OSError as exception:
-            self._session = {}
+            self._close_session()
             raise K1.K1ConnectionError(
                 f"Socket error, cannot communicate with hub {self._remoteaddress[0]} "
                 f"with id {self._k1_id}: {exception}"

@@ -443,26 +443,133 @@ async def test_process_command_socket_error(mock_k1_connector):
     assert mock_k1_connector.api_key is None
 
 
-async def test_reconnect_closes_previous_transport():
-    """Test the previous socket is closed when reconnecting after a timeout."""
+class FakeHub(asyncio.DatagramProtocol):
+    """A K1 hub on a local UDP port."""
+
+    def __init__(self, auth_response, command_response):
+        """Initialize the responses, no response is sent for None."""
+        self.auth_response = auth_response
+        self.command_response = command_response
+        self.connects = 0
+
+    def connection_made(self, transport):
+        """Store the transport."""
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        """Answer a connect or a command."""
+        if data.startswith(b"IOT_KEY?"):
+            self.connects += 1
+            response = self.auth_response
+        elif data == b"APP_answer_OK":
+            return
+        else:
+            response = self.command_response
+        if response is not None:
+            self.transport.sendto(response, addr)
+
+
+@pytest_asyncio.fixture
+async def start_hub():
+    """Start a fake hub, returns the hub, its K1 and the sockets of the K1."""
     loop = asyncio.get_running_loop()
-    # A hub that never answers
-    hub, _ = await loop.create_datagram_endpoint(
-        asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
-    )
-    k1 = K1("127.0.0.1", "ST_deadbeef0000", hub.get_extra_info("sockname")[1])
+    create_datagram_endpoint = loop.create_datagram_endpoint
+    started = []
+
+    async def _start_hub(auth_response=None, command_response=None):
+        transport, hub = await create_datagram_endpoint(
+            lambda: FakeHub(auth_response, command_response),
+            local_addr=("127.0.0.1", 0),
+        )
+        k1 = K1("127.0.0.1", "ST_1234567890ab", transport.get_extra_info("sockname")[1])
+        started.append((transport, k1))
+        return hub, k1, transports
+
     transports = []
-    try:
-        with patch("elro.k1.api.TIME_OUT", 0.01):
-            for _ in range(3):
-                with pytest.raises(K1.K1ConnectionError):
-                    await k1.async_process_command(GET_ALL_EQUIPMENT_STATUS)
-                transports.append(k1._transport)
-        assert [transport.is_closing() for transport in transports] == [
-            True,
-            True,
-            False,
-        ]
-    finally:
+
+    async def _create_datagram_endpoint(*args, **kwargs):
+        """Keep the transport of each socket that is opened."""
+        transport, protocol = await create_datagram_endpoint(*args, **kwargs)
+        transports.append(transport)
+        return transport, protocol
+
+    with (
+        patch.object(loop, "create_datagram_endpoint", _create_datagram_endpoint),
+        patch("elro.k1.api.TIME_OUT", 0.1),
+    ):
+        yield _start_hub
+    for transport, k1 in started:
         await k1.async_disconnect()
-        hub.close()
+        transport.close()
+
+
+@pytest.mark.parametrize(
+    "auth_response",
+    [
+        pytest.param(None, id="connect timeout"),
+        pytest.param(b"invalid", id="invalid connect response"),
+        pytest.param(MOCK_AUTH_RESPONSE_LIMITED, id="no API key"),
+        pytest.param(MOCK_AUTH_RESPONSE, id="command timeout"),
+    ],
+)
+async def test_failure_closes_socket(start_hub, auth_response):
+    """Test no socket stays open after a failure, the K1 may not be used again."""
+    hub, k1, transports = await start_hub(auth_response)
+    for _ in range(2):
+        with pytest.raises(K1.K1ConnectionError):
+            await k1.async_process_command(GET_ALL_EQUIPMENT_STATUS)
+        assert transports[-1].is_closing()
+    # Each command starts with a new session
+    assert hub.connects == len(transports) == 2
+
+
+async def test_cancelled_connect_closes_socket(start_hub):
+    """Test the socket is closed when connecting is cancelled."""
+    _, k1, transports = await start_hub()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.02):
+            await k1.async_connect()
+    assert [transport.is_closing() for transport in transports] == [True]
+
+
+async def test_reconnect_closes_previous_socket(start_hub):
+    """Test connecting again closes the socket of the active session."""
+    _, k1, transports = await start_hub(
+        MOCK_AUTH_RESPONSE, MOCK_DEVICE_STATUS_RESPONSE[-1]
+    )
+    await k1.async_connect()
+    await k1.async_connect()
+    assert [transport.is_closing() for transport in transports] == [True, False]
+    assert await k1.async_process_command(GET_ALL_EQUIPMENT_STATUS) == {}
+
+
+async def test_command_after_failed_reconnect(start_hub):
+    """Test a command connects again after reconnecting an active session failed."""
+    hub, k1, transports = await start_hub(
+        MOCK_AUTH_RESPONSE, MOCK_DEVICE_STATUS_RESPONSE[-1]
+    )
+    await k1.async_connect()
+    with (
+        patch.object(
+            asyncio.get_running_loop(),
+            "create_datagram_endpoint",
+            side_effect=OSError(101, "Network is unreachable"),
+        ),
+        pytest.raises(K1.K1ConnectionError, match="Network is unreachable"),
+    ):
+        await k1.async_connect()
+    assert await k1.async_process_command(GET_ALL_EQUIPMENT_STATUS) == {}
+    assert hub.connects == 2
+    assert [transport.is_closing() for transport in transports] == [True, False]
+
+
+async def test_concurrent_commands_connect_once(start_hub):
+    """Test commands that are started without a session share one connection."""
+    hub, k1, transports = await start_hub(
+        MOCK_AUTH_RESPONSE, MOCK_DEVICE_STATUS_RESPONSE[-1]
+    )
+    results = await asyncio.gather(
+        *(k1.async_process_command(GET_ALL_EQUIPMENT_STATUS) for _ in range(3))
+    )
+    assert results == [{}, {}, {}]
+    assert hub.connects == len(transports) == 1
