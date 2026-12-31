@@ -1,4 +1,4 @@
-"""Utilities to support Elro Connects P1 API."""
+"""Utilities to support Elro Connects hubs."""
 
 from __future__ import annotations
 
