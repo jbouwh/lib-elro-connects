@@ -120,6 +120,8 @@ class K1:
         self._msg_id = 0
         self._api_key = api_key
         self.status_callback: StatusCallback | None = None
+        # Called when a request for the status of the devices starts
+        self.status_request_callback: Callable[[], None] | None = None
         # True while a request waits for the status of the devices
         self._status_requested = False
 
@@ -281,7 +283,10 @@ class K1:
         """Get device names."""
         await self._lock.acquire()
         try:
-            if not self._session:
+            if not self._session or (
+                self._protocol and self._protocol.on_con_lost.done()
+            ):
+                # Nothing can answer if the socket was lost between two requests
                 await self._async_connect_locked()
             return await self._async_process_command_locked(attributes, **argv)
         except BaseException:
@@ -324,6 +329,8 @@ class K1:
             self._status_requested = (
                 Command.DEVICE_STATUS_UPDATE in attributes["receive_types"]
             )
+            if self._status_requested and self.status_request_callback is not None:
+                self.status_request_callback()
             self._transport.sendto(command)
             while True:
                 # Run loop until last item

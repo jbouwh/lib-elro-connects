@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import logging
 from typing import Any
@@ -63,12 +64,17 @@ class K1Hub(ElroHub):
         """Initialize the hub."""
         self.api = K1(host, hub_id, port, api_key)
         self.api.status_callback = self._handle_status
+        self.api.status_request_callback = self._handle_status_request
         self._devices: dict[int, DeviceData] = {}
         self._names: dict[int, DeviceData] = {}
         self._listeners: list[DeviceListener] = []
-        # The last status of each device, numbered in the order they came in
-        self._reports = 0
-        self._last_reports: dict[int, tuple[int, DeviceData]] = {}
+        self._get_devices_lock = asyncio.Lock()
+        # The last status of each device
+        self._last_reports: dict[int, DeviceData] = {}
+        # The last status of each device since the last request for them started
+        self._new_reports: dict[int, DeviceData] = {}
+        # The first status of new devices, until get_devices returns them
+        self._first_reports: dict[int, DeviceData] = {}
 
     async def connect(self) -> None:
         """Connect to the hub."""
@@ -80,16 +86,17 @@ class K1Hub(ElroHub):
 
     async def get_devices(self) -> dict[int, DeviceData]:
         """Return the devices by device id."""
-        started = self._reports
+        # The reports since a request are only about the last request
+        async with self._get_devices_lock:
+            return await self._get_devices_locked()
+
+    async def _get_devices_locked(self) -> dict[int, DeviceData]:
+        """Return the devices by device id, the lock must be held by the caller."""
         devices = await self.api.async_process_command(GET_ALL_EQUIPMENT_STATUS) or {}
         names = await self.api.async_process_command(GET_DEVICE_NAMES) or {}
         # An alarm can come in after the answer about the device
         devices.update(
-            {
-                device_id: dict(state)
-                for device_id, (number, state) in self._last_reports.items()
-                if number > started
-            }
+            {device_id: dict(state) for device_id, state in self._new_reports.items()}
         )
         # Devices without a status, like unsupported types, are not reported
         update_state_data(
@@ -98,12 +105,17 @@ class K1Hub(ElroHub):
         )
         self._names = names
         self._devices = devices
+        self._first_reports.clear()
         return devices
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
         self._listeners.append(listener)
         return lambda: self._listeners.remove(listener)
+
+    def _handle_status_request(self) -> None:
+        """Forget the reports from before a request, its answer is newer."""
+        self._new_reports.clear()
 
     def _handle_status(self, record: dict[str, Any], requested: bool) -> None:
         """Keep a status that the hub sent, and report it if it is news."""
@@ -114,23 +126,32 @@ class K1Hub(ElroHub):
             _LOGGER.debug("Ignoring invalid status %s: %r", record, err)
             return
         for device_id, state in states.items():
-            _, known = self._last_reports.get(device_id, (0, None))
+            known = self._last_reports.get(device_id)
             if known is not None and known[ATTR_DEVICE_TYPE] == state[ATTR_DEVICE_TYPE]:
                 # An alarm can come without the value
                 for key in _VALUES & known.keys():
                     state.setdefault(key, known[key])
-            self._reports += 1
-            self._last_reports[device_id] = (self._reports, state)
+            self._last_reports[device_id] = self._new_reports[device_id] = state
             # get_devices returns the answers to its request. Report an alarm or
             # a change right away, the next status can come before it returns
             if requested and not _is_news(known, state):
+                if known is None:
+                    self._first_reports[device_id] = state
                 continue
-            for listener in tuple(self._listeners):
-                try:
-                    listener(device_id, state | self._names.get(device_id, {}))
-                except Exception:
-                    # Other listeners, and the hub, still need this status
-                    _LOGGER.exception("Error in a listener for device %s", device_id)
+            # get_devices will not return this one, like a door that just opened
+            first = self._first_reports.pop(device_id, None)
+            if first is not None and _is_news(first, state):
+                self._report(device_id, first)
+            self._report(device_id, state)
+
+    def _report(self, device_id: int, state: DeviceData) -> None:
+        """Call the listeners with the status of a device."""
+        for listener in tuple(self._listeners):
+            try:
+                listener(device_id, state | self._names.get(device_id, {}))
+            except Exception:
+                # Other listeners, and the hub, still need this status
+                _LOGGER.exception("Error in a listener for device %s", device_id)
 
     async def test_alarm(self, device_id: int) -> None:
         """Start a test of the alarm of a device."""
