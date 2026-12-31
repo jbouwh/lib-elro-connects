@@ -10,7 +10,6 @@ so the output can be shared. Use --show-secrets to show them.
 from __future__ import annotations
 
 import argparse
-import ast
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 import contextlib
@@ -42,6 +41,8 @@ HIDDEN = "***"
 # A K1 stores a name in 15 bytes
 MAX_NAME_LENGTH = 15
 SILENCE_ATTEMPTS = 3
+# The commands of a K2 that need the right hub
+CHANGING_COMMANDS = ("pair", "send", "silence", "test")
 
 # Not only ST_, a K1 also sends ST_answer_OK
 _CONNECTOR_ID = re.compile(r"ST_[0-9A-Fa-f]{6,}")
@@ -90,14 +91,36 @@ class Output:
         """Hide a connector ID, without the prefix it is the MAC address of a K1."""
         self.hide(hub_id.removeprefix("ST_"))
 
+    def hide_received(self, value: object) -> None:
+        """Hide the connector ID in a frame of a K2, as the library reads it."""
+        if isinstance(value, str) and value.startswith("{"):
+            with contextlib.suppress(ValueError):
+                value = json.loads(value)
+        hub_id = value.get("devID") if isinstance(value, dict) else None
+        if isinstance(hub_id, str) and hub_id != "NULL":
+            # As it is, and as it is written in a frame
+            for text in (
+                hub_id,
+                repr(hub_id)[1:-1],
+                json.dumps(hub_id)[1:-1],
+                json.dumps(hub_id, ensure_ascii=False)[1:-1],
+            ):
+                self.hide_connector_id(text)
+
+    def _hide_known(self, text: str) -> str:
+        # The longest first, a secret can be a part of another one
+        for secret in sorted(self._secrets, key=len, reverse=True):
+            text = text.replace(secret, HIDDEN)
+        return text
+
     def mask(self, text: str) -> str:
         """Return the text without secrets."""
         if self.show_secrets:
             return text
+        text = self._hide_known(text)
+        # A frame that the library cannot read
         text = _K2_CONNECTOR_ID.sub(self._mask_connector_id, text)
-        # The longest first, a secret can be a part of another one
-        for secret in sorted(self._secrets, key=len, reverse=True):
-            text = text.replace(secret, HIDDEN)
+        text = self._hide_known(text)
         text = _CONNECTOR_ID.sub(f"ST_{HIDDEN}", text)
         text = _K1_KEYS.sub(rf"\1:{HIDDEN}", text)
         text = _K1_COMMAND_KEY.sub(rf"\1{HIDDEN}", text)
@@ -106,17 +129,12 @@ class Output:
         return text if _K2_OTHER_COMMAND.search(masked) else masked
 
     def _mask_connector_id(self, match: re.Match[str]) -> str:
-        if match[3] == "NULL":
-            # A search for any hub
+        if match[3] == "NULL" or HIDDEN in match[3]:
+            # A search for any hub, or already hidden
             return match[0]
         if match[4]:
             # Hide it here, and in the lines that follow
             self.hide_connector_id(match[3])
-            for decode in (json.loads, ast.literal_eval):
-                # Other lines can have the text without escapes
-                with contextlib.suppress(ValueError, SyntaxError):
-                    self.hide_connector_id(decode(f"{match[2]}{match[3]}{match[2]}"))
-                    break
             return match[0]
         return f"{match[1]}{match[2]}{HIDDEN}"
 
@@ -162,6 +180,9 @@ class OutputHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         """Print a log record."""
         try:
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            for arg in args:
+                self._out.hide_received(arg)
             self._out(self.format(record))
         except Exception:  # noqa: BLE001, as each logging handler does
             self.handleError(record)
@@ -462,11 +483,23 @@ async def create_k2_hub(args: argparse.Namespace, out: Output) -> K2Hub:
     if args.host:
         return K2Hub(args.host, args.id)
     out(f"Searching for a K2 with a broadcast to {args.broadcast}")
-    if (gateway := await discover_gateway(args.broadcast)) is None:
+    if args.command in CHANGING_COMMANDS:
+        # Waits for all hubs, a device ID exists on each of them
+        gateways = await discover_gateways(args.broadcast)
+    else:
+        gateway = await discover_gateway(args.broadcast)
+        gateways = [gateway] if gateway else []
+    for gateway in gateways:
+        out.hide_connector_id(gateway.device_name)
+        out(f"Found {gateway.device_name} at {gateway.ip}")
+    if not gateways:
         raise ToolError("No K2 was found, use --host and --id")
-    out.hide_connector_id(gateway.device_name)
-    out(f"Found {gateway.device_name} at {gateway.ip}")
-    return K2Hub(gateway.ip, gateway.device_name)
+    if len(gateways) > 1:
+        raise ToolError(
+            f"{len(gateways)} hubs were found, use --host and --id to choose one."
+            " The command 'k2 discover --show-secrets' shows them"
+        )
+    return K2Hub(gateways[0].ip, gateways[0].device_name)
 
 
 async def run_discover(args: argparse.Namespace, out: Output) -> int:

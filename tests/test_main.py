@@ -20,6 +20,8 @@ from elro.k1 import api as k1_api
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import GatewayInfo, PairingResult, UpdateSource
 from elro.k2.parser import parse_status_record
+from elro.k2.protocol import encode_message
+from elro.k2.transport import _SharedSocket
 from elro.utils import get_string_from_ascii, set_device_name
 from examples import socket_demo
 
@@ -203,12 +205,29 @@ def test_mask_connector_id_after_its_frame():
 
 
 @pytest.mark.parametrize(
-    "frame", [r'{"devID":"K2\\AB\u00e9"}', str({"devID": "K2\\AB\xe9"})]
+    "hub_id", ["K2_AB\\CD", "K2_ABCD\\", "K2_AB\\\\", 'K2_AB"CD', "K2'AB\"\xe9", HUB_ID]
 )
-def test_mask_connector_id_with_escapes(frame):
-    out = tool.Output()
-    assert "AB" not in out.mask(frame)
-    assert out.mask("Discovery: K2\\AB\xe9 answered") == "Discovery: *** answered"
+@pytest.mark.parametrize("plaintext", [True, False])
+@pytest.mark.parametrize("ascii_only", [True, False])
+def test_raw_log_hides_any_connector_id(capsys, hub_id, plaintext, ascii_only):
+    """Log a reply to a search like the library does."""
+    frame = {"action": "NODE_ACK", "devID": hub_id, "msg": {"CMD_CODE": 0}}
+    text = json.dumps(frame, ensure_ascii=ascii_only)
+    handler = tool.OutputHandler(tool.Output())
+    logging.basicConfig(level=logging.DEBUG, handlers=[handler], force=True)
+    logger = logging.getLogger("elro")
+    packet = encode_message(text, plaintext)
+    _SharedSocket().datagram_received(packet, ("192.0.2.1", 1025))
+    logger.debug("Discovery: %s answered", hub_id)
+    logger.debug("%s", frame)
+    output = capsys.readouterr().out
+    assert "AB" not in output
+    assert "34567890ab" not in output
+    assert len(output.splitlines()) >= 3
+    assert re.search(r"Discovery: (ST_)?\*\*\* answered", output)
+    # The rest of the frame stays
+    assert output.count("NODE_ACK") >= 2
+    assert output.count("CMD_CODE") >= 2
 
 
 def test_output_with_an_unsupported_character(monkeypatch):
@@ -750,6 +769,33 @@ def test_k2_search(k2_gateway, capsys):
         assert tool.main(["k2", "devices"]) == 1
     with pytest.raises(SystemExit):
         tool.main(["k2", "devices", "--host", "192.0.2.1"])
+
+
+@pytest.mark.parametrize(
+    "command", [["test", "1"], ["silence", "1"], ["send", "1", "50"], ["pair"]]
+)
+def test_k2_search_finds_more_hubs(k2_gateway, capsys, command):
+    hubs = [K2Gateway("192.0.2.1", HUB_ID), K2Gateway("192.0.2.2", "ST_ab0987654321")]
+    with (
+        patch.object(tool, "discover_gateways", AsyncMock(return_value=hubs)),
+        patch.object(K2Gateway, "pair_new_device") as pair,
+    ):
+        assert tool.main(["k2", *command]) == 1
+    output = capsys.readouterr().out
+    assert "Found ST_*** at 192.0.2.2" in output
+    assert "2 hubs were found, use --host and --id" in output
+    k2_gateway.assert_not_called()
+    pair.assert_not_called()
+
+
+def test_k2_search_for_a_command(k2_gateway):
+    gateways = AsyncMock(return_value=[K2Gateway("192.0.2.1", HUB_ID)])
+    with patch.object(tool, "discover_gateways", gateways):
+        assert tool.main(["k2", "silence", "1", *FAST]) == 0
+    k2_gateway.assert_called_once_with(1, "50000000")
+    with patch.object(tool, "discover_gateways", AsyncMock(return_value=[])):
+        assert tool.main(["k2", "silence", "1", *FAST]) == 1
+    k2_gateway.assert_called_once()
 
 
 def test_k2_discover_hides_another_form_of_id(capsys):
