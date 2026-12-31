@@ -230,6 +230,11 @@ class K1:
             if not self._session:
                 await self._async_connect_locked()
             return await self._async_process_command_locked(attributes, **argv)
+        except BaseException:
+            # On any failure, nobody closes the socket if the caller does not
+            # try again
+            self._close_session()
+            raise
         finally:
             self._lock.release()
 
@@ -246,7 +251,6 @@ class K1:
             or not self._loop
             or ATTR_KEY not in self._session
         ):
-            self._close_session()
             raise K1.K1ConnectionError(
                 "Not connected to a K1 hub or incorrect API key."
             )
@@ -297,14 +301,12 @@ class K1:
                     self._transport.sendto(ACK_APP.encode("utf-8"))
                     break
         except (TimeoutError, ValueError, asyncio.CancelledError) as exception:
-            self._close_session()
             raise K1.K1ConnectionError(
                 "Not received the expected result, cannot connect to "
                 f"hub {self._remoteaddress[0]} with id {self._k1_id}."
                 f" {exception.args}"
             ) from exception
         except OSError as exception:
-            self._close_session()
             raise K1.K1ConnectionError(
                 f"Socket error, cannot communicate with hub {self._remoteaddress[0]} "
                 f"with id {self._k1_id}: {exception}"
