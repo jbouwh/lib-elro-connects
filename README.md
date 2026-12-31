@@ -103,7 +103,8 @@ A K1 reports its API key itself. If that key is missing or wrong, add
 have to be known, so you can use this to find out how a new device works. **A code
 can sound an alarm**, which the tool does not silence: use `silence` for that. On a
 K1, a test alarm stops by itself after it has sounded 3 times, or earlier if you
-silence it. Whether it stops by itself on a K2 is not known.
+silence it. This can be different for other types of devices, and is not known for a
+K2.
 
 On a K2, `silence` only works for a type of device that the library knows. For
 another one you can try `send DEVICE_ID 50`, which silences most alarms, but this
