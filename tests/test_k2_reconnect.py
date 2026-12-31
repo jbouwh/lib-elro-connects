@@ -6,7 +6,7 @@ import json
 import pytest
 import pytest_asyncio
 
-from elro.hub import HubConnectionError, UnsupportedError
+from elro.hub import HubConnectionError, HubError, InvalidNameError, UnsupportedError
 from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.hub import K2Hub
 from elro.k2.protocol import decrypt_message, encrypt_message
@@ -322,9 +322,11 @@ async def test_set_name_sends_nothing_after_an_error(k2, hub):
     pings = k2.pings
     # A name that is not allowed is refused before connecting again
     await lose_socket()
-    for name in ("", "a name that is too long", "\xe9" * 8, "a$b"):
-        with pytest.raises(ValueError, match="The name"):
+    for name in ("", "a name that is too long", "\xe9" * 8, "a$b", "\U0001f525"):
+        with pytest.raises(InvalidNameError, match="The name") as error:
             await hub.set_name(1, name)
+        # A program that only handles a HubError also handles this one
+        assert isinstance(error.value, HubError)
     assert k2.pings == pings
     with pytest.raises(UnsupportedError, match="Unknown device 9"):
         await hub.set_name(9, "Kitchen")
@@ -336,6 +338,28 @@ async def test_set_name_sends_nothing_after_an_error(k2, hub):
         await hub.set_name(1, "Kitchen")
     with pytest.raises(HubConnectionError):
         await hub.get_names()
+
+
+@pytest.mark.parametrize(
+    ("stored", "name"),
+    [
+        # The hub ignores the command
+        ("404040404040404040404048616c6c24", "Hall"),
+        # It stores something else: with the CRC, without an end, or no hex
+        ("40404040404040404b69746368656e2493AE", None),
+        ("40404040404040404040404040404040", None),
+        ("not a name in hex, but 32 digits", None),
+    ],
+)
+async def test_devices_after_a_failed_rename(k2, hub, stored, name):
+    await hub.set_name(1, "Kitchen")
+    await asyncio.wait_for(k2.renames.get(), 2)
+    k2.names["0001"] = stored
+    device = (await hub.get_devices())[1]
+    assert device["device_state"] == "NORMAL"
+    assert device.get("name") == name
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
 
 
 async def test_socket_demo(k2, monkeypatch, capsys):

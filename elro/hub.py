@@ -27,6 +27,10 @@ class UnsupportedError(HubError):
     """The hub or device does not support the request."""
 
 
+class InvalidNameError(HubError, ValueError):
+    """The hub cannot store the name."""
+
+
 def complete_code(code: str) -> str:
     """Return a code for a device with all 8 digits."""
     if not re.fullmatch("[0-9A-Fa-f]{1,8}", code):

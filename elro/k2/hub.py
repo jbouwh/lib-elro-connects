@@ -21,6 +21,7 @@ from elro.hub import (
     DeviceListener,
     ElroHub,
     HubConnectionError,
+    InvalidNameError,
     UnsupportedError,
     complete_code,
 )
@@ -168,11 +169,14 @@ class K2Hub(ElroHub):
     async def set_name(self, device_id: int, name: str) -> None:
         """Change the name of a device.
 
-        This only sends the name, use get_names to read it back. Raises ValueError
-        if the hub cannot store the name.
+        This only sends the name, use get_names to read it back. Each error is a
+        HubError, also the InvalidNameError for a name that the hub cannot store.
         """
         # Before anything is sent, also to connect again
-        encode_name(name)
+        try:
+            encode_name(name)
+        except ValueError as err:
+            raise InvalidNameError(str(err)) from err
         await self._confirm_session()
         if device_id not in self.gateway.devices:
             raise UnsupportedError(f"Unknown device {device_id}")

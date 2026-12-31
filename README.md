@@ -230,9 +230,9 @@ asyncio.run(main())
   not arrive.
 - A name has at most 15 bytes in the GBK encoding, in which characters like `é` take
   2 bytes. It cannot be empty, have a `$` or start with `@`. On a K1 it also cannot
-  have characters above U+00FF, such as Chinese ones. On a K2, `set_name()` raises a
-  `ValueError`, which is not a `HubError`, for a name that is not allowed. On a K1 it
-  does not check the name.
+  have characters above U+00FF, such as Chinese ones. On a K2, `set_name()` raises an
+  `InvalidNameError` for a name that is not allowed, which is a `HubError` and a
+  `ValueError`. On a K1 it does not check the name.
 - `set_name()` works for a K2 from version `0.7.0.0b4`. Call `get_devices()` before
   it, an unknown device raises `UnsupportedError`. It only sends the name:
   `K2Hub.get_names()` returns the names that the hub sends after it. A name that is
