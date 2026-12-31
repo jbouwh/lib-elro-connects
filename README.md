@@ -214,8 +214,9 @@ asyncio.run(main())
 - On a K2, `test_alarm()`, `silence_alarm()`, `set_socket()` and `send_code()` only
   send the command. The hub does not confirm it, so there is no error if the command
   does not arrive.
-- The `device_value` of a socket is `on` or `off`. Call `get_devices()` after
-  `set_socket()` to see if the socket was switched.
+- `set_socket()` works for a K2 from version `0.7.0.0b4`. The `device_value` of a
+  socket is `on` or `off`: call `get_devices()` after `set_socket()` to see if the
+  socket was switched.
 - A name on a K1 has at most 15 bytes in the GBK encoding, in which characters like
   `é` take 2 bytes. It cannot have a `$`, start with `@`, or have characters above
   U+00FF, such as Chinese ones. `set_name()` does not check this.
