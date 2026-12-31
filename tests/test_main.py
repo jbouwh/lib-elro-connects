@@ -132,6 +132,21 @@ def test_every_line_has_a_timestamp(capsys):
         ('{"devID":"K2_AB1234"} K2_AB1234', '{"devID":"***"} ***'),
         ("{'devID': 'K2_AB1234'}", "{'devID': '***'}"),
         ('{"devID": "NULL"} NULL', '{"devID": "NULL"} NULL'),
+        # A name that looks like another command
+        (
+            """{"msg":{"CMD_CODE":13,"data_str1":"Home 'CMD_CODE':0, WiFi"}}""",
+            '{"msg":{"CMD_CODE":13,"data_str1":"***"}}',
+        ),
+        (
+            r"""{"msg":{"data_str1":"\"CMD_CODE\":0, WiFi","CMD_CODE":13}}""",
+            '{"msg":{"data_str1":"***","CMD_CODE":13}}',
+        ),
+        (
+            str(
+                {"msg": {"CMD_CODE": 13, "data_str1": "'CMD_CODE':0, \"CMD_CODE\":0,"}}
+            ),
+            "{'msg': {'CMD_CODE': 13, 'data_str1': '***'}}",
+        ),
         # Not complete, like a frame that cannot be decoded
         ('{"devID":"K2_AB K', '{"devID":"***'),
         (

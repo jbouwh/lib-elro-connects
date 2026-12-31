@@ -99,9 +99,9 @@ class Output:
         text = _CONNECTOR_ID.sub(f"ST_{HIDDEN}", text)
         text = _K1_KEYS.sub(rf"\1:{HIDDEN}", text)
         text = _K1_COMMAND_KEY.sub(rf"\1{HIDDEN}", text)
-        if not _K2_OTHER_COMMAND.search(text):
-            text = _K2_WIFI_NAME.sub(rf"\1\2{HIDDEN}\2", text)
-        return text
+        # Look for the command outside the name, which can have any text
+        masked = _K2_WIFI_NAME.sub(rf"\1\2{HIDDEN}\2", text)
+        return text if _K2_OTHER_COMMAND.search(masked) else masked
 
     def _mask_connector_id(self, match: re.Match[str]) -> str:
         if match[3] == "NULL":
