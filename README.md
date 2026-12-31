@@ -62,7 +62,8 @@ Disable the integration in Home Assistant while you use the tool:
 
 - A K1 can miss requests or send incomplete answers if two programs use it at the
   same time.
-- A K2 needs UDP port 1025, which only one program can use.
+- For a K2, the tool needs UDP port 1025 of your own computer. Also stop other
+  programs on it that use this port.
 
 | Command | Hub | Description |
 | -- | -- | -- |
@@ -101,10 +102,10 @@ A K1 reports its API key itself. If that key is missing or wrong, add
 
 `send` sends a code of 1 to 8 hex digits, zeros are added to it. The device does not
 have to be known, so you can use this to find out how a new device works. **A code
-can sound an alarm**, which the tool does not silence: use `silence` for that. On a
-K1, a test alarm stops by itself after it has sounded 3 times, or earlier if you
-silence it. This can be different for other types of devices, and is not known for a
-K2.
+can sound an alarm**, which the tool does not silence: use `silence` for that. The
+test alarm of a fire alarm on a K1 was seen to stop by itself after it had sounded 3
+times. Do not count on this: other types of devices can be different, and it is not
+known for a K2.
 
 On a K2, `silence` only works for a type of device that the library knows. For
 another one you can try `send DEVICE_ID 50`, which silences most alarms, but this
