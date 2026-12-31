@@ -373,7 +373,7 @@ def test_actions(fake_hub, args, action):
 @pytest.mark.parametrize(
     ("args", "error"),
     [
-        (["test", "9"], "There is no supported device 9"),
+        (["test", "9"], "There is no device 9"),
         (["rename", "9", "Hall"], "There is no supported device 9"),
         (["socket", "1", "on"], "Device 1 is not a socket"),
     ],
@@ -549,7 +549,30 @@ def test_k2_silence_needs_a_known_device(k2_gateway, capsys):
     assert tool.main(["k2", "silence", "1", *K2_ARGS, *FAST]) == 0
     assert [call.args for call in k2_gateway.call_args_list] == [(1, "50000000")]
     assert tool.main(["k2", "silence", "9", *K2_ARGS, *FAST]) == 1
-    assert "There is no supported device 9" in capsys.readouterr().out
+    assert "There is no device 9" in capsys.readouterr().out
+
+
+def test_k2_alarm_of_a_type_without_shared_data(k2_gateway, capsys):
+    siren = {3: parse_status_record("03020E4064AAFF")}
+    with (
+        patch.object(K2Gateway, "sync_devices", AsyncMock(return_value=siren)),
+        patch.object(K2Gateway, "devices", siren),
+    ):
+        assert tool.main(["k2", "silence", "3", *K2_ARGS, *FAST]) == 0
+        args = ["k2", "test", "3", *K2_ARGS, *FAST, "--duration", "0.01"]
+        assert tool.main(args) == 0
+    assert "type 020E is not supported" in capsys.readouterr().out
+    assert [call.args for call in k2_gateway.call_args_list] == [
+        (3, "50000000"),
+        (3, "51000000"),
+        (3, "50000000"),
+    ]
+
+
+def test_k2_device_without_an_alarm(k2_gateway, capsys):
+    assert tool.main(["k2", "silence", "2", *K2_ARGS, *FAST]) == 1
+    assert "does not support this" in capsys.readouterr().out
+    k2_gateway.assert_not_called()
 
 
 def test_k2_raw_log_is_restored(k2_gateway):

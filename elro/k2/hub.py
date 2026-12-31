@@ -92,19 +92,26 @@ class K2Hub(ElroHub):
         # From a successful connect until disconnect
         self._in_use = False
         self._connected = False
-        self._reconnect_lock = asyncio.Lock()
+        # A disconnect does not wait for a connect that is busy, but makes it fail
+        self._disconnects = 0
+        self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Connect to the hub."""
-        await self._connect()
-        self._in_use = True
+        disconnects = self._disconnects
+        async with self._connect_lock:
+            await self._connect(disconnects)
+            self._in_use = True
 
-    async def _connect(self) -> None:
+    async def _connect(self, disconnects: int) -> None:
         self._connected = False
         try:
             await self.gateway.connect()
         except OSError as err:
             raise HubConnectionError(f"Cannot open UDP port 1025: {err}") from err
+        if disconnects != self._disconnects:
+            await self.gateway.disconnect()
+            raise HubConnectionError("Disconnected while connecting to the hub")
         if not self.gateway.activated:
             await self.gateway.disconnect()
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
@@ -113,20 +120,17 @@ class K2Hub(ElroHub):
     async def disconnect(self) -> None:
         """Disconnect from the hub."""
         self._in_use = False
+        self._disconnects += 1
         await self.gateway.disconnect()
 
     async def _restore_connection(self) -> None:
         """Connect again if the socket was lost, that drops messages silently."""
-        async with self._reconnect_lock:
+        async with self._connect_lock:
             if not self._in_use:
                 raise HubConnectionError("Not connected to the hub")
             if self._connected and not self.gateway.connection_lost:
                 return
-            await self._connect()
-            if not self._in_use:
-                # Disconnected in the meantime
-                await self.gateway.disconnect()
-                raise HubConnectionError("Not connected to the hub")
+            await self._connect(self._disconnects)
 
     async def get_devices(self) -> dict[int, DeviceData]:
         """Return the devices by device id."""
@@ -170,6 +174,8 @@ class K2Hub(ElroHub):
         # The hub ignores a command without an error if it is not activated
         if not self.gateway.activated and not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        if not self._in_use or self.gateway.connection_lost:
+            raise HubConnectionError("The connection was closed")
         # Looked up last, the device can be replaced while waiting for the hub
         device = self.gateway.devices.get(device_id)
         action = getattr(device.profile, attribute) if device else None

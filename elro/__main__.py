@@ -302,6 +302,14 @@ class HubTester:
             raise ToolError(f"There is no supported device {self.args.device_id}")
         return device
 
+    def _check_device(self) -> None:
+        """Check that the hub has the device, the hub checks if it has an alarm.
+
+        A K2 can sound and silence devices without a shared type, like a siren.
+        """
+        if self.args.device_id not in self._shown:
+            raise ToolError(f"There is no device {self.args.device_id}")
+
     async def command_devices(self) -> None:
         """Show the devices once."""
         await self.show_devices()
@@ -315,7 +323,7 @@ class HubTester:
     async def command_test(self) -> int:
         """Sound the alarm of a device for a while."""
         await self.show_devices()
-        self._device()
+        self._check_device()
         self.out(f"Testing the alarm of device {self.args.device_id}")
         self.out.check()
         try:
@@ -370,7 +378,7 @@ class HubTester:
         if isinstance(self.hub, K2Hub):
             # The command depends on the type of the device
             await self.show_devices()
-            self._device()
+            self._check_device()
         silenced = await self._silence()
         await self.follow(count=1)
         return 0 if silenced else 1

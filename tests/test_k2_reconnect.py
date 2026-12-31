@@ -187,3 +187,60 @@ async def test_device_is_replaced_while_connecting_again(k2, hub):
     await hub.silence_alarm(1)
     assert hub.gateway.devices[1].profile.mute_action == "02500000"
     assert await asyncio.wait_for(k2.actions.get(), 2) == "02500000"
+
+
+def after_activation(hub, action):
+    """Run an action between the reply to an activation and its result."""
+    activate = hub.gateway.activate
+
+    async def activate_and_act():
+        result = await activate()
+        hub.gateway.activate = activate
+        await action()
+        return result
+
+    hub.gateway.activate = activate_and_act
+
+
+async def test_disconnect_right_after_the_activation(k2, hub):
+    await hub.disconnect()
+    after_activation(hub, hub.disconnect)
+    with pytest.raises(HubConnectionError, match="Disconnected while connecting"):
+        await hub.connect()
+    with pytest.raises(HubConnectionError, match="Not connected"):
+        await hub.silence_alarm(1)
+    assert not transport_mod.shared_socket_is_open()
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_connection_closed_right_before_a_command(k2, hub, reconnect, lost):
+    if reconnect:
+        await lose_socket()
+    else:
+        k2.silent = True
+        with pytest.raises(HubConnectionError):
+            await hub.get_devices()
+        k2.silent = False
+    after_activation(hub, lose_socket if lost else hub.disconnect)
+    with pytest.raises(HubConnectionError, match=r"closed|Disconnected"):
+        await hub.silence_alarm(1)
+    if lost:
+        await hub.silence_alarm(1)
+        assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
+async def test_connect_after_disconnect_during_a_connect(k2, hub):
+    await hub.disconnect()
+    k2.silent = True
+    first = asyncio.ensure_future(hub.connect())
+    await asyncio.sleep(0.05)
+    await hub.disconnect()
+    second = asyncio.ensure_future(hub.connect())
+    await asyncio.sleep(0.05)
+    k2.silent = False
+    with pytest.raises(HubConnectionError):
+        await first
+    await second
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
