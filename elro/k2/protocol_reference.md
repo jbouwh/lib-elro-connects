@@ -553,6 +553,34 @@ UDP messages seen by `UdpControlProxy` contain `msg`; the probe should log the r
   - Device type suffix `401` is repeater; then status uses `alarmMessage[14:24]`.
   - Status with bytes `status[2:4] == 00` is ignored.
 
+**Confirmed against hardware** for the test button of a Siterwell GS198A-C smoke alarm (type
+`013`). The frame has no `CMD_CODE`, and is acknowledged with code `11`:
+
+```json
+{"action": "NODE_SEND", "devID": "ST_1234567890", "msg": {"deviceID": 1, "alarmMessage": "000CA100060013045317DF00C63A"}}
+```
+
+| Slice | Value | Meaning |
+| --- | --- | --- |
+| `[0:4]` | `000C` | Unknown, the same in all frames seen. |
+| `[4:6]` | `A1` | Event type. |
+| `[6:10]` | `0006` | Sub-device 6. |
+| `[10:14]` | `0013` | Device type. |
+| `[14:22]` | `045317DF` | Status: 4 bars, battery 83%, state `17` (test alarm), sub-state `DF`. |
+| `[22:28]` | `00C63A` | Unknown, probably a checksum. |
+
+The two other frames seen were `000CA10006001304531771007ABB` (device 6, `deviceID` 2) and
+`000CA100050013032717C6FE6289` (device 5, 3 bars, battery 39%, `deviceID` 3). So `msg.deviceID`
+looks like a counter, it is not the sub-device.
+
+Not known yet: what a frame of a real alarm looks like, whether the hub sends one when the alarm
+ends, and whether the `CMD_CODE 55` records change during an alarm. Repeater, scene, reminder and
+gateway events have not been seen either, so their layout above comes from the app only.
+
+The library handles the status like that of a `CMD_CODE 19` push. Unlike the app it does not
+ignore a status with battery byte `00`, as that could hide an alarm; it logs a warning instead.
+Scene, reminder and gateway events are only logged.
+
 Gateway alert status strings from `DeviceStatusUtil.getGatewayAlert`:
 
 | Status | Meaning from app string key |
@@ -616,6 +644,7 @@ Live example: sub 1 = `"04"` (4 bars), subs 2 and 3 = `"03"` (3 bars). Confirmed
 | `55` | **device alarm** — smoke/CO/heat/water triggered |
 | `50` | silenced |
 | `BB` | alert (matches BB test action code) |
+| `17` | test alarm (matches the `17` test action code), seen from a GS198A-C in an `alarmMessage` |
 | `11` | fault / tamper |
 | other | offline / unknown |
 

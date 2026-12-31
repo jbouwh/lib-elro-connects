@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from typing import Any, NamedTuple
 
 from elro.k2.device_profiles import get_profile
@@ -45,6 +46,8 @@ from elro.utils import decode_name
 _LOGGER = logging.getLogger(__name__)
 
 _SIGNAL_TABLE: dict[str, int] = {"00": 1, "01": 1, "02": 2, "03": 3, "04": 4}
+
+_HEX = re.compile(r"[0-9A-Fa-f]+")
 
 # Type codes that should never be deleted even when trailing status is 0000
 _NO_DELETE_TYPES = {"0025"}
@@ -200,6 +203,58 @@ def parse_sync_response(obj: dict[str, Any]) -> dict[int, SubDevice]:
     return devices
 
 
+def _device_from_status(sub_id: int, raw_type: str, status: str) -> SubDevice:
+    """Return the device that a push with a status is about."""
+    device_type = normalize_type(raw_type)
+    signal, battery, alarm = decode_device_status(status)
+    return _with_thermostat_status(
+        SubDevice(
+            sub_id=sub_id,
+            raw_type=raw_type,
+            device_type=device_type,
+            profile=get_profile(device_type),
+            signal_bars=signal,
+            battery_pct=battery,
+            alarm_state=alarm,
+            raw_status=status,
+        )
+    )
+
+
+def parse_alarm_message(message: Any) -> SubDevice | None:
+    """Parse the ``alarmMessage`` of an event frame into a SubDevice.
+
+    Layout, confirmed with the test button of a GS198A-C smoke alarm:
+      [0:4]    unknown, "000C" in all frames seen
+      [4:6]    event type: "AC" = scene, "BC" = reminder, else an event ("A1")
+      [6:10]   sub_id, 0 for an event of the gateway itself
+      [10:14]  raw device type
+      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed)
+      last 6   unknown, probably a checksum
+
+    Returns None for an event that is not about a sub-device, and raises
+    ValueError if the message cannot be decoded.
+    """
+    if not isinstance(message, str) or not _HEX.fullmatch(message):
+        raise ValueError("not a hex string")
+    if len(message) < 6:
+        raise ValueError("too short")
+    if message[4:6].upper() in {"AC", "BC"}:
+        return None
+    if len(message) < 10:
+        raise ValueError("too short")
+    if (sub_id := int(message[6:10], 16)) == 0:
+        return None
+
+    raw_type = message[10:14]
+    end = 24 if raw_type.endswith("401") else 22
+    if len(message) < end:
+        raise ValueError("too short")
+    if raw_type.upper() == "FFFF":
+        raise ValueError("no device type")
+    return _device_from_status(sub_id, raw_type, message[14:end])
+
+
 def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
     """Parse a CMD_CODE 19 unsolicited push into a SubDevice.
 
@@ -239,15 +294,14 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
         return None
 
     raw_type = data_str1[4:8]
-    device_type = normalize_type(raw_type)
-    profile = get_profile(device_type)
 
     if data_str2.upper() == "NULL":
+        device_type = normalize_type(raw_type)
         return SubDevice(
             sub_id=sub_id,
             raw_type=raw_type,
             device_type=device_type,
-            profile=profile,
+            profile=get_profile(device_type),
             signal_bars=0,
             battery_pct=0,
             alarm_state=AlarmState.UNKNOWN,
@@ -255,19 +309,7 @@ def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
         )
 
     if len(data_str2) == 8:
-        signal, battery, alarm = decode_device_status(data_str2)
-        return _with_thermostat_status(
-            SubDevice(
-                sub_id=sub_id,
-                raw_type=raw_type,
-                device_type=device_type,
-                profile=profile,
-                signal_bars=signal,
-                battery_pct=battery,
-                alarm_state=alarm,
-                raw_status=data_str2,
-            )
-        )
+        return _device_from_status(sub_id, raw_type, data_str2)
 
     _LOGGER.debug(
         "CMD_CODE 19 sub_id=%d: unrecognised data_str2 length %d, value=%r",
