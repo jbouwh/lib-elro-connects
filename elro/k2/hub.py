@@ -22,13 +22,13 @@ from elro.hub import (
     DeviceListener,
     ElroHub,
     HubConnectionError,
-    InvalidNameError,
     UnsupportedError,
+    check_name,
     complete_code,
 )
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import SubDevice, UpdateSource
-from elro.utils import decode_device_status, encode_name
+from elro.utils import decode_device_status
 
 # Type codes of K2 devices that the K1 does not know
 K2_TYPES = {
@@ -200,10 +200,7 @@ class K2Hub(ElroHub):
         HubError, also the InvalidNameError for a name that the hub cannot store.
         """
         # Before anything is sent, also to connect again
-        try:
-            encode_name(name)
-        except ValueError as err:
-            raise InvalidNameError(str(err)) from err
+        check_name(name)
         await self._confirm_session()
         if device_id not in self.gateway.devices:
             raise UnsupportedError(f"Unknown device {device_id}")

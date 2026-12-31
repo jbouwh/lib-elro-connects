@@ -306,11 +306,14 @@ def get_device_names(content: list) -> dict:
 
 
 def set_device_name(argv: dict) -> None:
-    """Convert the device_name attribute to a hex representation including crc."""
+    """Convert the device_name attribute to a hex representation including crc.
+
+    Raises ValueError if the hub cannot store the name.
+    """
     if device_name := argv.get("device_name"):
-        device_name_hex = get_ascii(device_name)
-        crc = crc_maker(device_name)
-        argv["device_name"] = f"{device_name_hex}{crc}"
+        field = encode_name(device_name)
+        # The app calculates the CRC of the hex text, not of the name itself
+        argv["device_name"] = f"{field}{crc_maker(field)}"
     else:
         raise ValueError("Value for device_name is not set!")
 

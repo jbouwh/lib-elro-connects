@@ -11,6 +11,8 @@ from collections.abc import Callable
 import re
 from typing import Any
 
+from elro.utils import encode_name
+
 DeviceData = dict[str, Any]
 DeviceListener = Callable[[int, DeviceData], None]
 
@@ -36,6 +38,14 @@ def complete_code(code: str) -> str:
     if not re.fullmatch("[0-9A-Fa-f]{1,8}", code):
         raise ValueError("A code has 1 to 8 hex digits")
     return code.ljust(8, "0")
+
+
+def check_name(name: str) -> None:
+    """Raise an InvalidNameError if a hub cannot store the name of a device."""
+    try:
+        encode_name(name)
+    except ValueError as err:
+        raise InvalidNameError(str(err)) from err
 
 
 class ElroHub(ABC):
@@ -69,7 +79,10 @@ class ElroHub(ABC):
         raise UnsupportedError("Sockets are not supported by this hub")
 
     async def set_name(self, device_id: int, name: str) -> None:
-        """Change the name of a device."""
+        """Change the name of a device.
+
+        Raises InvalidNameError if the hub cannot store the name.
+        """
         raise UnsupportedError("Renaming is not supported by this hub")
 
     async def send_code(self, device_id: int, code: str) -> None:

@@ -20,6 +20,7 @@ from elro.hub import (
     DeviceListener,
     ElroHub,
     UnsupportedError,
+    check_name,
     complete_code,
 )
 from elro.k1.api import K1
@@ -178,6 +179,7 @@ class K1Hub(ElroHub):
 
     async def set_name(self, device_id: int, name: str) -> None:
         """Set the name of a device."""
+        check_name(name)
         await self.api.async_process_command(
             SET_DEVICE_NAME, device_ID=device_id, device_name=name
         )

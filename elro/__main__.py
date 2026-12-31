@@ -631,14 +631,6 @@ def device_name(value: str) -> str:
     return value
 
 
-def k1_device_name(value: str) -> str:
-    """Return a name that the library can send to a K1."""
-    if any(ord(char) > 0xFF for char in value):
-        # The library cannot calculate the checksum of these
-        raise argparse.ArgumentTypeError("The name has unsupported characters")
-    return device_name(value)
-
-
 def create_parser() -> argparse.ArgumentParser:
     """Return the parser of the command line."""
     parser = argparse.ArgumentParser(
@@ -763,7 +755,7 @@ def create_parser() -> argparse.ArgumentParser:
         )
         rename.add_argument(
             "name",
-            type=k1_device_name if model == "k1" else device_name,
+            type=device_name,
             help="the new name, at most 15 bytes. Accented characters take 2 bytes",
         )
         if model == "k2":

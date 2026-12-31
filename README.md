@@ -232,10 +232,9 @@ asyncio.run(main())
   socket is `on` or `off`: call `get_devices()` after `set_socket()` to see if the
   socket was switched.
 - A name has at most 15 bytes in the GBK encoding, in which characters like `é` take
-  2 bytes. It cannot be empty, have a `$` or start with `@`. On a K1 it also cannot
-  have characters above U+00FF, such as Chinese ones. On a K2, `set_name()` raises an
+  2 bytes. It cannot be empty, have a `$` or start with `@`. `set_name()` raises an
   `InvalidNameError` for a name that is not allowed, which is a `HubError` and a
-  `ValueError`. On a K1 it does not check the name.
+  `ValueError`.
 - `set_name()` works for a K2 from version `0.7.0.0b4`. Call `get_devices()` before
   it, an unknown device raises `UnsupportedError`. It only sends the name:
   `K2Hub.get_names()` returns the names that the hub sends after it. A name that is

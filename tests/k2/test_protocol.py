@@ -25,7 +25,6 @@ from elro.k2.protocol import (
         # The example of the K1 in protocol.md
         ("Kitchen", "40404040404040404b69746368656e2493AE"),
         ("Hall", "404040404040404040404048616c6c246690"),
-        # The K1 code has no checksum for these characters
         ("\u53a8\u623f", "4040404040404040404040b3f8b7bf24"),
     ],
 )

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from elro.command import SILENCE_ALARM, TEST_ALARM, TEST_ALARM_ALT
+from elro.command import SET_DEVICE_NAME, SILENCE_ALARM, TEST_ALARM, TEST_ALARM_ALT
 from elro.device import (
     DEVICE_VALUE_OFF,
     DEVICE_VALUE_ON,
@@ -15,7 +15,7 @@ from elro.device import (
     STATE_OFFLINE,
     device_type_name,
 )
-from elro.hub import UnsupportedError
+from elro.hub import HubError, InvalidNameError, UnsupportedError
 from elro.k1.hub import K1Hub
 from elro.k2 import gateway as gateway_mod
 from elro.k2.device_profiles import DEVICE_PROFILES
@@ -58,6 +58,27 @@ async def test_k1_test_alarm_depends_on_the_device_type():
         TEST_ALARM_ALT,
         SILENCE_ALARM,
     ]
+
+
+async def test_k1_set_name():
+    hub = K1Hub("192.0.2.1", "ST_1234567890ab")
+    hub.api.async_process_command = AsyncMock()
+    await hub.set_name(1, "Kitchen")
+    hub.api.async_process_command.assert_awaited_once_with(
+        SET_DEVICE_NAME, device_ID=1, device_name="Kitchen"
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["", "  ", "a name that is too long", "\xe9" * 8, "a$b", "\U0001f525"]
+)
+async def test_k1_set_name_refuses_an_invalid_name(name):
+    hub = K1Hub("192.0.2.1", "ST_1234567890ab")
+    hub.api.async_process_command = AsyncMock()
+    with pytest.raises(InvalidNameError, match="The name") as error:
+        await hub.set_name(1, name)
+    assert isinstance(error.value, HubError)
+    hub.api.async_process_command.assert_not_called()
 
 
 async def test_k2_actions_come_from_the_device_profile():

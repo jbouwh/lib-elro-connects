@@ -450,8 +450,6 @@ def test_wrong_device(fake_hub, capsys, args, error):
         "",
         "a name that is too long",
         "\U0001f525",
-        # Valid GBK, but the checksum fails
-        "\u53a8\u623f",
         "a$b",
         "@home",
     ],
@@ -461,9 +459,11 @@ def test_invalid_name(name):
         tool.main(["k1", "rename", "1", name, *K1_ARGS])
 
 
-@pytest.mark.parametrize("name", ["15 characters !", "me@home", "caf\xe9"])
+@pytest.mark.parametrize(
+    "name", ["15 characters !", "me@home", "caf\xe9", "\u53a8\u623f"]
+)
 def test_valid_name_is_stored_unchanged(name):
-    argv = {"device_name": tool.k1_device_name(name)}
+    argv = {"device_name": tool.device_name(name)}
     set_device_name(argv)
     assert get_string_from_ascii(argv["device_name"][:32]) == name
 
