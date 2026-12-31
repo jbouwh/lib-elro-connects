@@ -33,15 +33,16 @@ from elro.k1 import api as k1_api
 from elro.k1.hub import K1Hub
 from elro.k2.gateway import PAIRING_TIMEOUT_SECONDS, discover_gateway, discover_gateways
 from elro.k2.hub import K2Hub
+from elro.utils import encode_name
 
 ENV_API_KEY = "ELRO_API_KEY"
 ENV_USERNAME = "ELRO_USERNAME"
 ENV_PASSWORD = "ELRO_PASSWORD"  # noqa: S105, the name of a variable
 
 HIDDEN = "***"
-# A K1 stores a name in 15 bytes
-MAX_NAME_LENGTH = 15
 SILENCE_ATTEMPTS = 3
+# How many times to read a name back from a K2
+NAME_ATTEMPTS = 3
 
 # Not only ST_, a K1 also sends ST_answer_OK
 _CONNECTOR_ID = re.compile(r"ST_[0-9A-Fa-f]{6,}")
@@ -405,13 +406,55 @@ class HubTester:
         await self.hub.send_code(self.args.device_id, self.args.code)
         await self.follow(count=1)
 
-    async def command_rename(self) -> None:
+    async def command_rename(self) -> int:
         """Change the name of a device."""
         await self.show_devices()
+        if isinstance(self.hub, K2Hub):
+            # Also a device without a shared type has a name
+            self._check_device()
+            return await self._rename_k2(self.hub)
         self._device()
         self.out(f"Renaming device {self.args.device_id} to {self.args.name}")
         await self.hub.set_name(self.args.device_id, self.args.name)
         await self.follow(count=1)
+        return 0
+
+    async def _rename_k2(self, hub: K2Hub) -> int:
+        """Change the name of a device of a K2, and read it back."""
+        device_id, name = self.args.device_id, self.args.name
+        if hub.gateway.devices[device_id].nickname == name:
+            # Reading it back would not show if the hub accepted it
+            self.out(f"Device {device_id} already has the name {name}, nothing is sent")
+            return 0
+        self.out(f"Renaming device {device_id} to {name}")
+        await hub.set_name(device_id, name)
+        reported = None
+        for _ in range(NAME_ATTEMPTS):
+            await asyncio.sleep(self.args.interval)
+            self.out("Reading the names")
+            try:
+                names = await hub.get_names()
+            except HubError as err:
+                if is_cancelled():
+                    raise
+                self.out(f"reading failed: {err}")
+                continue
+            reported = names.get(device_id, reported)
+            if reported == name:
+                self.out(f"Device {device_id} was renamed, the hub reports {name}")
+                return 0
+        if reported is None:
+            self.out(
+                f"WARNING: the hub did not report a name for device {device_id}. This"
+                " does not mean that renaming failed, as a K2 can leave names out."
+                " Check the name later with the devices command"
+            )
+        else:
+            self.out(
+                f"WARNING: device {device_id} was not renamed so far, the hub reports"
+                f" {reported}"
+            )
+        return 1
 
     async def command_info(self) -> None:
         """Show what a K2 reports about itself."""
@@ -545,19 +588,20 @@ def device_code(value: str) -> str:
 
 
 def device_name(value: str) -> str:
-    """Return a name that the K1 can store."""
+    """Return a name that a hub can store."""
     try:
-        length = len(value.encode("gbk"))
-    except UnicodeEncodeError as err:
-        raise argparse.ArgumentTypeError("has unsupported characters") from err
+        encode_name(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+    return value
+
+
+def k1_device_name(value: str) -> str:
+    """Return a name that the library can send to a K1."""
     if any(ord(char) > 0xFF for char in value):
         # The library cannot calculate the checksum of these
-        raise argparse.ArgumentTypeError("has unsupported characters")
-    if "$" in value or value.startswith("@"):
-        raise argparse.ArgumentTypeError("cannot have a $, or start with @")
-    if not 0 < length <= MAX_NAME_LENGTH:
-        raise argparse.ArgumentTypeError(f"must have 1 to {MAX_NAME_LENGTH} bytes")
-    return value
+        raise argparse.ArgumentTypeError("The name has unsupported characters")
+    return device_name(value)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -671,6 +715,16 @@ def create_parser() -> argparse.ArgumentParser:
             help="1 to 8 hex digits, zeros are added to it. For example 0101 switches"
             " a socket of a K1 on, and 0100 off",
         )
+        rename = commands.add_parser(
+            "rename",
+            parents=[device, hub_options, polling],
+            help="change the name of a device",
+        )
+        rename.add_argument(
+            "name",
+            type=k1_device_name if model == "k1" else device_name,
+            help="the new name, at most 15 bytes. Accented characters take 2 bytes",
+        )
         if model == "k1":
             socket = commands.add_parser(
                 "socket",
@@ -678,12 +732,6 @@ def create_parser() -> argparse.ArgumentParser:
                 help="switch a socket",
             )
             socket.add_argument("state", choices=("on", "off"))
-            rename = commands.add_parser(
-                "rename",
-                parents=[device, hub_options, polling],
-                help="change the name of a device",
-            )
-            rename.add_argument("name", type=device_name)
         else:
             commands.add_parser(
                 "discover", parents=[k2_network], help="search for hubs"

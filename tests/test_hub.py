@@ -66,7 +66,7 @@ async def test_k2_actions_come_from_the_device_profile():
     with pytest.raises(UnsupportedError):
         await hub.test_alarm(9)
     with pytest.raises(UnsupportedError):
-        await hub.set_name(1, "Kitchen")
+        await hub.set_socket(1, True)
 
 
 K2_RECORD = "0100134064AAFF"

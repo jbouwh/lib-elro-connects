@@ -152,6 +152,36 @@ device count.
 
 [protocol issue #1]: https://github.com/ldebruijn/elro-connects-k2-protocol/issues/1
 
+### Renaming a sub-device (CMD_CODE 5)
+
+`rev_str1` is the sub-device id as 2-byte hex, `rev_str3` is empty and `rev_str2` is the name. The
+app method is known, but not what it puts in `rev_str2`, and no frame of a K2 was captured. The
+library sends:
+
+| Part | Content | Example for "Kitchen" |
+| --- | --- | --- |
+| 16 bytes | `@` padding, the name in GBK, `$` | `40404040404040404b69746368656e24` |
+| 2 bytes | CRC of the **hex text** before it, in lower case | `93AE` |
+
+What this is based on:
+
+- The K2 returns a name in the same 16-byte field (`CMD_CODE 17`), and the command has the same
+  number and app method as on the K1.
+- For the K1 the vendor published the source of a related app ([SmDetailActivity]). It sends
+  `ds + ByteUtil.CRCmaker(ds)`, with `ds = CoderUtils.getAscii(name)`. The result is the same as in
+  the example in `protocol.md`.
+- `CMD_CODE 24` takes a block with a CRC for each name, so the K2 also uses CRCs of names.
+
+**Not confirmed on a K2:** whether it wants the CRC, what it does with a name in a wrong format, and
+whether it acknowledges the command. `device_name_code` in `elro/k2/protocol.py` is the only place
+that builds this format.
+
+The name has at most 15 GBK bytes. It cannot contain `$` or start with `@`, as it could not be read
+back. A client has to ask for the names again to see the result. A name that is missing in that
+answer is no proof that renaming failed, see "Name sync" above.
+
+[SmDetailActivity]: https://github.com/Siterwell/familywell-lidl-android/blob/HEAD/branch/lidl/app/src/main/java/me/hekr/sthome/equipment/detail/SmDetailActivity.java
+
 ### Full connection sequence (confirmed)
 
 ```
@@ -345,7 +375,7 @@ Fields are always sent as `rev_str1`, `rev_str2`, `rev_str3`.
 | 2 | `INCREASE_EQUIPMENT` | `increaseEquipment` | always `"00"` | empty | empty | Opens a join window. Implemented — see "Pairing". |
 | 3 | `REPLACE_EQUIPMENT` | `replaceEquipment` | sub-device id | replacement code | empty | Pairing/maintenance. |
 | 4 | `DELETE_EQUIPMENT` | `deleteEquipment` | sub-device id | empty | empty | Destructive; avoid initially. |
-| 5 | `MODIFY_EQUIPMENT_NAME` | `modifyEquipmentName` | sub-device id | name/code | empty | Config; avoid initially. |
+| 5 | `MODIFY_EQUIPMENT_NAME` | `modifyEquipmentName` | sub-device id | name/code | empty | Rename. Implemented — see "Renaming a sub-device". |
 | 6 | `CHOOSE_SCENE` | `choseScene` | scene id as 1-byte hex | empty | empty | Scene activation; possible HA button later. |
 | 7 | `CANCEL_INCREASE_EQUIPMENT` | `cancelIncreaseDevice` | empty | empty | empty | Closes a join window. Implemented — see "Pairing". |
 | 8 | `INCREASE_AUTOMATION` | `increaseAutomation` | empty | automation code | empty | Automation management; not first HA target. |
@@ -806,6 +836,8 @@ Deliberately not guessed at — treat as opaque rather than inventing semantics:
 - **Does `CMD_CODE 54` with CRC `00020000` always return the full device list?** It matches the
   app's empty-cache behaviour and holds for three devices, but has not been confirmed with a
   larger installation.
+- **Does `CMD_CODE 5` need the CRC after the name?** The library sends it, like the app does for a
+  K1. See "Renaming a sub-device".
 - **How long the K2 accepts `APP_SEND` after activation** is not precisely known. The library
   re-activates on a 60 s timer, which is comfortably inside the working window, but the actual
   expiry has not been measured.

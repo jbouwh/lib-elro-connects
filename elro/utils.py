@@ -133,6 +133,34 @@ def get_ascii(input_string: str) -> str | None:
     return new_name.encode("GBK").hex()
 
 
+# The number of bytes that a hub stores for a name, without its "$"
+MAX_NAME_LENGTH = 15
+
+
+def encode_name(name: str) -> str:
+    """Encode a name as a GBK name field of 32 hex characters.
+
+    This is the reverse of decode_name. Raises ValueError if a hub cannot store
+    the name, or would return another one.
+    """
+    try:
+        length = len(name.encode("gbk"))
+    except UnicodeEncodeError as err:
+        raise ValueError("The name has unsupported characters") from err
+    if not name.strip():
+        raise ValueError("The name is empty")
+    if length > MAX_NAME_LENGTH:
+        raise ValueError(
+            f"The name has {length} bytes, the maximum is {MAX_NAME_LENGTH}."
+            " Accented characters take 2 bytes"
+        )
+    if "$" in name or name.startswith("@"):
+        raise ValueError("The name cannot have a $, or start with @")
+    field = get_ascii(name)
+    assert field is not None
+    return field
+
+
 def crc_maker(msg):
     """
     Create a CRC string.

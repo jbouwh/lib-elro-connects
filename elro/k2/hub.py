@@ -26,7 +26,7 @@ from elro.hub import (
 )
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import SubDevice, UpdateSource
-from elro.utils import decode_device_status
+from elro.utils import decode_device_status, encode_name
 
 # Type codes of K2 devices that the K1 does not know
 K2_TYPES = {
@@ -164,6 +164,28 @@ class K2Hub(ElroHub):
             raise ValueError("A device ID has at most two bytes")
         await self._confirm_session()
         self.gateway.send_device_action(device_id, code)
+
+    async def set_name(self, device_id: int, name: str) -> None:
+        """Change the name of a device.
+
+        This only sends the name, use get_names to read it back. Raises ValueError
+        if the hub cannot store the name.
+        """
+        # Before anything is sent, also to connect again
+        encode_name(name)
+        await self._confirm_session()
+        if device_id not in self.gateway.devices:
+            raise UnsupportedError(f"Unknown device {device_id}")
+        self.gateway.send_device_name(device_id, name)
+
+    async def get_names(self) -> dict[int, str]:
+        """Return the names that the hub sends now by device id.
+
+        A name can be missing: the hub does not send one for a device that was never
+        named, and it can leave out others.
+        """
+        await self._confirm_session()
+        return await self.gateway.sync_device_names()
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
