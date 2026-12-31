@@ -180,9 +180,14 @@ port 1025. It is based on
 This library has not been tested with an Elro K2. One user
 [reports](https://github.com/jbouwh/ha-elro-connects/issues/108)
 that a Siterwell GS198A-C works as a K2: 8 fire alarms were found, with their
-name, battery and signal. The alarms themselves did not work: this hub sends an
-alarm in a frame that the library does not process yet, so the state stayed
-`NORMAL` during a test alarm.
+name, battery and signal.
+
+Alarms that the hub pushes are processed, but this is only confirmed with frames
+of that hub for the test button of a smoke alarm. Not known yet is:
+
+- what the hub sends for a real alarm
+- if `get_devices()` reports an alarm as long as it lasts. If it does not, the
+  state returns to `NORMAL` at the next call
 
 Sockets and changing the name of a device are not supported on a K2.
 
