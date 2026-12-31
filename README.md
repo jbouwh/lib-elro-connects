@@ -68,6 +68,7 @@ disabling the integration in Home Assistant.
 | `test DEVICE_ID` | K1, K2 | **Sound the alarm** of a device, and silence it after 10 seconds |
 | `silence DEVICE_ID` | K1, K2 | Silence the alarm of a device |
 | `socket DEVICE_ID on\|off` | K1 | Switch a socket |
+| `send DEVICE_ID CODE` | K1, K2 | Send a hex code to a device, see below |
 | `rename DEVICE_ID NAME` | K1 | Change the name of a device |
 | `discover` | K2 | Search for hubs |
 | `info` | K2 | Show information about the hub |
@@ -92,6 +93,34 @@ and API key.
 
 A K1 reports its API key itself. If that key is missing or wrong, add
 `--ask-api-key` to enter it.
+
+### Send a code to a device
+
+`send` sends a code of 1 to 8 hex digits, zeros are added to it. The device does not
+have to be known, so you can use this to find out how a new device works. **A code
+can sound an alarm**, which is not silenced after it: use `silence` for that.
+
+| Code | Hub | Action |
+| -- | -- | -- |
+| `0101`, `0100` | K1 | Switch a socket on or off |
+| `17` | K1, K2 | Test a fire alarm, and some smoke alarms |
+| `BB` | K1, K2 | Test most other alarms |
+
+```bash
+# Switch socket 3 on, and show the frames
+python -m elro k1 send 3 0101 --raw --host 192.168.1.10 --id ST_xxxxxxxxxxxx
+```
+
+The scripts in the `examples` folder keep working. `socket_demo.py` does the same as
+`send`, with `k2` in front of the IP address for a K2:
+
+```bash
+python examples/socket_demo.py 192.168.1.10 ST_xxxxxxxxxxxx 3 0101
+python examples/socket_demo.py k2 192.168.1.10 ST_xxxxxxxxxxxx 3 0101
+```
+
+The scripts do not hide the connector ID and API key. Check their output before you
+share it, or use `python -m elro` instead.
 
 ### Share the output
 
@@ -139,6 +168,7 @@ asyncio.run(main())
 | `test_alarm(device_id)` | K1, K2 | Sound the alarm of a device |
 | `silence_alarm(device_id)` | K1, K2 | Silence the alarm of a device |
 | `set_socket(device_id, on)` | K1 | Switch a socket |
+| `send_code(device_id, code)` | K1, K2 | Send a hex code of at most 8 digits to a device. It is not checked, and can sound an alarm |
 | `set_name(device_id, name)` | K1 | Change the name of a device, see the limits below |
 | `add_listener(listener)` | K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
 
@@ -150,8 +180,9 @@ asyncio.run(main())
 - The methods raise `HubConnectionError` if the hub cannot be reached, and
   `UnsupportedError` if the hub or device does not support the action. Both are a
   `HubError`.
-- On a K2, `test_alarm()` and `silence_alarm()` only send the command. The hub does
-  not confirm it, so there is no error if the command does not arrive.
+- On a K2, `test_alarm()`, `silence_alarm()` and `send_code()` only send the
+  command. The hub does not confirm it, so there is no error if the command does
+  not arrive.
 - A name on a K1 has at most 15 bytes in the GBK encoding, in which characters like
   `é` take 2 bytes. It cannot have a `$`, start with `@`, or have characters above
   U+00FF, such as Chinese ones. `set_name()` does not check this.
