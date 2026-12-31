@@ -86,6 +86,8 @@ class K2Hub(ElroHub):
     def __init__(self, host: str, hub_id: str) -> None:
         """Initialize the hub."""
         self.gateway = K2Gateway(host, hub_id)
+        # Devices of the last update with a type that get_devices leaves out
+        self.unsupported_devices: dict[int, SubDevice] = {}
 
     async def connect(self) -> None:
         """Connect to the hub."""
@@ -106,12 +108,15 @@ class K2Hub(ElroHub):
         """Return the devices by device id."""
         if not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
-        devices = await self.gateway.sync_devices()
-        return {
-            device_id: data
-            for device_id, device in devices.items()
-            if (data := device_data(device)) is not None
-        }
+        devices: dict[int, DeviceData] = {}
+        unsupported: dict[int, SubDevice] = {}
+        for device_id, device in (await self.gateway.sync_devices()).items():
+            if (data := device_data(device)) is None:
+                unsupported[device_id] = device
+            else:
+                devices[device_id] = data
+        self.unsupported_devices = unsupported
+        return devices
 
     async def test_alarm(self, device_id: int) -> None:
         """Start a test of the alarm of a device."""

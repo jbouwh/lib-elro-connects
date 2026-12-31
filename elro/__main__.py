@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+import contextlib
 from datetime import datetime
 import getpass
 import logging
+import math
 import os
 import platform
 import re
@@ -37,16 +39,21 @@ ENV_PASSWORD = "ELRO_PASSWORD"  # noqa: S105, the name of a variable
 HIDDEN = "***"
 # A K1 stores a name in 15 bytes
 MAX_NAME_LENGTH = 15
+SILENCE_ATTEMPTS = 3
 
 # Not only ST_, a K1 also sends ST_answer_OK
 _CONNECTOR_ID = re.compile(r"ST_[0-9A-Fa-f]{6,}")
+# The connector ID in a frame of a K2, which can have another form
+_K2_CONNECTOR_ID = re.compile(r"""["']devID["']\s*:\s*(["'])((?:\\.|(?!\1).)+)\1""")
 # The reply of a K1 on a connect, which can have \n in front as text, and the key
 # in each command
 _K1_KEYS = re.compile(r"(KEY|BIND):[^\s\\]+")
 _K1_COMMAND_KEY = re.compile(r"""(["']ctrlKey["']\s*:\s*["'])[^"']*""")
 # The gateway info of a K2 holds the Wi-Fi name
 _K2_INFO = re.compile(r"""["']CMD_CODE["']\s*:\s*13\b""")
-_K2_WIFI_NAME = re.compile(r"""(["']data_str1["']\s*:\s*)(["'])(?:\\.|(?!\2).)*\2""")
+_K2_WIFI_NAME = re.compile(
+    r"""(["'](?:data|rev)_str1["']\s*:\s*)(["'])(?:\\.|(?!\2).)*\2"""
+)
 
 # Not shown for a device, or shown separately
 _HIDDEN_ATTRIBUTES = (
@@ -67,16 +74,25 @@ class Output:
     def __init__(self, show_secrets: bool = False) -> None:
         """Initialize the output."""
         self.show_secrets = show_secrets
+        self.closed = False
         self._secrets: set[str] = set()
 
     def hide(self, *secrets: str | None) -> None:
         """Hide these values from now on."""
         self._secrets.update(secret for secret in secrets if secret)
 
+    def hide_connector_id(self, hub_id: str) -> None:
+        """Hide a connector ID, without the prefix it is the MAC address of a K1."""
+        self.hide(hub_id.removeprefix("ST_"))
+
     def mask(self, text: str) -> str:
         """Return the text without secrets."""
         if self.show_secrets:
             return text
+        for match in _K2_CONNECTOR_ID.finditer(text):
+            # Also hide it in the lines that follow. NULL is a search for any hub
+            if match[2] != "NULL":
+                self.hide_connector_id(match[2])
         # The longest first, a secret can be a part of another one
         for secret in sorted(self._secrets, key=len, reverse=True):
             text = text.replace(secret, HIDDEN)
@@ -88,11 +104,30 @@ class Output:
         return text
 
     def __call__(self, text: str) -> None:
-        """Print the text."""
+        """Print the text, does not raise as an alarm can be sounding."""
         now = datetime.now().isoformat(sep=" ", timespec="milliseconds")
         for line in self.mask(text).splitlines():
+            self._print(f"{now} {line}")
+
+    def _print(self, line: str) -> None:
+        if self.closed:
+            return
+        try:
             # Flush, as the output can be redirected to a file
-            print(f"{now} {line}", flush=True)
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            self._print(line.encode("ascii", "backslashreplace").decode())
+        except (OSError, ValueError):
+            # E.g. the output was sent to a program that stopped
+            self.closed = True
+            with contextlib.suppress(OSError, ValueError):
+                # Python flushes the output again when it stops
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+    def check(self) -> None:
+        """Raise an error if nobody can see the output anymore."""
+        if self.closed:
+            raise ToolError("The output is closed")
 
 
 class OutputHandler(logging.Handler):
@@ -200,11 +235,10 @@ class HubTester:
             for device_id, data in self.devices.items()
         }
         if isinstance(self.hub, K2Hub):
-            for device_id, device in self.hub.gateway.devices.items():
-                result.setdefault(
-                    device_id,
+            for device_id, device in self.hub.unsupported_devices.items():
+                result[device_id] = (
                     f"{device_id} ({device.nickname or '-'}): type"
-                    f" {device.raw_type} is not supported, status={device.raw_status}",
+                    f" {device.raw_type} is not supported, status={device.raw_status}"
                 )
         return dict(sorted(result.items()))
 
@@ -240,18 +274,12 @@ class HubTester:
         if not changed and not missing:
             self.out("poll: no changes")
 
-    async def follow(self, duration: float | None = None, count: int = 0) -> None:
+    async def follow(self, count: int = 0) -> None:
         """Keep polling, also to keep the session with a K2 alive."""
-        loop = asyncio.get_running_loop()
-        end = None if duration is None else loop.time() + duration
         polls = 0
         while not count or polls < count:
-            wait = self.args.interval
-            if end is not None:
-                wait = min(wait, end - loop.time())
-                if wait <= 0:
-                    return
-            await asyncio.sleep(wait)
+            self.out.check()
+            await asyncio.sleep(self.args.interval)
             await self._poll()
             polls += 1
 
@@ -275,40 +303,63 @@ class HubTester:
         """Sound the alarm of a device for a while."""
         await self.show_devices()
         self._device()
-        device_id = self.args.device_id
-        self.out(f"Testing the alarm of device {device_id}")
-        silenced = True
+        self.out(f"Testing the alarm of device {self.args.device_id}")
+        self.out.check()
         try:
-            await self.hub.test_alarm(device_id)
-            await self.follow(self.args.duration)
+            await self._sound()
         except UnsupportedError:
             # The alarm was not started
             raise
         except BaseException:
             await self._silence()
             raise
-        else:
-            silenced = await self._silence()
-        await self.follow(self.args.interval)
+        silenced = await self._silence()
+        await self.follow(count=1)
         return 0 if silenced else 1
 
+    async def _sound(self) -> None:
+        """Start the alarm and follow the state until it has to be silenced."""
+        try:
+            # Also stops a command or poll that is still waiting for the hub
+            async with asyncio.timeout(self.args.duration) as limit:
+                await self.hub.test_alarm(self.args.device_id)
+                await self.follow()
+        except (TimeoutError, HubError):
+            # The K1 reports that it was stopped as a connection error
+            if not limit.expired() or is_cancelled():
+                raise
+
     async def _silence(self) -> bool:
-        """Silence the alarm, returns if the command was sent."""
+        """Silence the alarm, returns if the command was sent.
+
+        This does not stop on an error or Ctrl+C, that can leave the alarm sounding.
+        """
         device_id = self.args.device_id
         self.out(f"Silencing the alarm of device {device_id}")
-        try:
-            await self.hub.silence_alarm(device_id)
-        except HubError as err:
-            self.out(f"WARNING: could not silence the alarm: {err}")
-            return False
-        return True
+        silenced = False
+        for _ in range(SILENCE_ATTEMPTS):
+            try:
+                await self.hub.silence_alarm(device_id)
+            except (Exception, asyncio.CancelledError) as err:  # noqa: BLE001
+                reason = str(err) or type(err).__name__
+                self.out(f"WARNING: could not silence the alarm: {reason}")
+                if isinstance(err, UnsupportedError):
+                    break
+            else:
+                silenced = True
+                break
+        if is_cancelled():
+            raise asyncio.CancelledError
+        return silenced
 
     async def command_silence(self) -> int:
         """Silence the alarm of a device."""
-        await self.show_devices()
-        self._device()
+        if isinstance(self.hub, K2Hub):
+            # The command depends on the type of the device
+            await self.show_devices()
+            self._device()
         silenced = await self._silence()
-        await self.follow(self.args.interval)
+        await self.follow(count=1)
         return 0 if silenced else 1
 
     async def command_socket(self) -> None:
@@ -318,7 +369,7 @@ class HubTester:
             raise ToolError(f"Device {self.args.device_id} is not a socket")
         self.out(f"Switching socket {self.args.device_id} {self.args.state}")
         await self.hub.set_socket(self.args.device_id, self.args.state == "on")
-        await self.follow(self.args.interval)
+        await self.follow(count=1)
 
     async def command_rename(self) -> None:
         """Change the name of a device."""
@@ -326,7 +377,7 @@ class HubTester:
         self._device()
         self.out(f"Renaming device {self.args.device_id} to {self.args.name}")
         await self.hub.set_name(self.args.device_id, self.args.name)
-        await self.follow(self.args.interval)
+        await self.follow(count=1)
 
     async def command_info(self) -> None:
         """Show what a K2 reports about itself."""
@@ -378,6 +429,7 @@ async def create_k2_hub(args: argparse.Namespace, out: Output) -> K2Hub:
     out(f"Searching for a K2 with a broadcast to {args.broadcast}")
     if (gateway := await discover_gateway(args.broadcast)) is None:
         raise ToolError("No K2 was found, use --host and --id")
+    out.hide_connector_id(gateway.device_name)
     out(f"Found {gateway.device_name} at {gateway.ip}")
     return K2Hub(gateway.ip, gateway.device_name)
 
@@ -386,6 +438,7 @@ async def run_discover(args: argparse.Namespace, out: Output) -> int:
     """Show each K2 on the network."""
     gateways = await discover_gateways(args.broadcast)
     for gateway in gateways:
+        out.hide_connector_id(gateway.device_name)
         out(f"Found {gateway.device_name} at {gateway.ip}")
     out(f"{len(gateways)} K2 hub(s)")
     if gateways and not out.show_secrets:
@@ -434,8 +487,9 @@ async def run_cloud(args: argparse.Namespace, out: Output) -> int:
 
 def positive(value: str) -> float:
     """Return a number above zero."""
-    if (number := float(value)) <= 0:
-        raise argparse.ArgumentTypeError("must be above 0")
+    number = float(value)
+    if not (math.isfinite(number) and number > 0):
+        raise argparse.ArgumentTypeError("must be a number above 0")
     return number
 
 
@@ -445,8 +499,13 @@ def device_name(value: str) -> str:
         length = len(value.encode("gbk"))
     except UnicodeEncodeError as err:
         raise argparse.ArgumentTypeError("has unsupported characters") from err
+    if any(ord(char) > 0xFF for char in value):
+        # The library cannot calculate the checksum of these
+        raise argparse.ArgumentTypeError("has unsupported characters")
+    if "$" in value or value.startswith("@"):
+        raise argparse.ArgumentTypeError("cannot have a $, or start with @")
     if not 0 < length <= MAX_NAME_LENGTH:
-        raise argparse.ArgumentTypeError(f"must have 1 to {MAX_NAME_LENGTH} characters")
+        raise argparse.ArgumentTypeError(f"must have 1 to {MAX_NAME_LENGTH} bytes")
     return value
 
 
@@ -597,8 +656,25 @@ def read_secrets(args: argparse.Namespace, out: Output) -> None:
             args.api_key = getpass.getpass("API key: ")
         out.hide(args.api_key)
     if hub_id := getattr(args, "id", None):
-        # Without the prefix it is the MAC address of a K1
-        out.hide(hub_id.removeprefix("ST_"))
+        out.hide_connector_id(hub_id)
+
+
+@contextlib.contextmanager
+def raw_output(args: argparse.Namespace, out: Output) -> Iterator[None]:
+    """Show the frames if asked for."""
+    logger = logging.getLogger("elro")
+    handler, level = k1_api.K1UDPHandler, logger.level
+    if getattr(args, "raw", False):
+        if args.model == "k1":
+            # The log of the K1 does not have all frames
+            k1_api.K1UDPHandler = k1_frame_logger(out)  # type: ignore[misc]
+        else:
+            logger.setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        k1_api.K1UDPHandler = handler  # type: ignore[misc]
+        logger.setLevel(level)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -618,12 +694,6 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.WARNING, handlers=[OutputHandler(out)], force=True
     )
-    if getattr(args, "raw", False):
-        if args.model == "k1":
-            # The log of the K1 does not have all frames
-            k1_api.K1UDPHandler = k1_frame_logger(out)  # type: ignore[misc]
-        else:
-            logging.getLogger("elro").setLevel(logging.DEBUG)
 
     out(
         f"lib-elro-connects {__version__}, Python {platform.python_version()},"
@@ -632,7 +702,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.model == "cloud":
             return asyncio.run(run_cloud(args, out))
-        return asyncio.run(run_hub(args, out))
+        with raw_output(args, out):
+            return asyncio.run(run_hub(args, out))
     except KeyboardInterrupt:
         out("Stopped")
         return 130

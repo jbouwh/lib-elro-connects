@@ -2,11 +2,14 @@
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import re
+import sys
 import threading
-from unittest.mock import AsyncMock, patch
+import time
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -16,6 +19,7 @@ from elro.k1 import api as k1_api
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import GatewayInfo, PairingResult, UpdateSource
 from elro.k2.parser import parse_status_record
+from elro.utils import get_string_from_ascii, set_device_name
 
 HUB_ID = "ST_1234567890ab"
 API_KEY = "deadbeef012345678deadbeef0123456"
@@ -91,6 +95,8 @@ def fake_hub():
 
 
 FAST = ["--interval", "0.01"]
+TEST = ["k1", "test", "1", *K1_ARGS, *FAST]
+TESTED = ["connect", ("test", 1), ("silence", 1), "disconnect"]
 
 
 def test_every_line_has_a_timestamp(capsys):
@@ -120,6 +126,13 @@ def test_every_line_has_a_timestamp(capsys):
             "{'msg': {'data_str1': \"***\", 'CMD_CODE': 13}}",
         ),
         (
+            '{"msg":{"CMD_CODE":13,"rev_str1":"My wifi","rev_str2":"0000"}}',
+            '{"msg":{"CMD_CODE":13,"rev_str1":"***","rev_str2":"0000"}}',
+        ),
+        ('{"devID":"K2_AB1234"} K2_AB1234', '{"devID":"***"} ***'),
+        ("{'devID': 'K2_AB1234'}", "{'devID': '***'}"),
+        ('{"devID": "NULL"} NULL', '{"devID": "NULL"} NULL'),
+        (
             '{"msg":{"CMD_CODE":130,"data_str1":"0001"}}',
             '{"msg":{"CMD_CODE":130,"data_str1":"0001"}}',
         ),
@@ -134,6 +147,21 @@ def test_mask_known_values():
     out = tool.Output()
     out.hide("secret", "secret-long", None, "")
     assert out.mask("a secret-long secret") == "a *** ***"
+
+
+def test_mask_connector_id_after_its_frame():
+    out = tool.Output()
+    out.mask('Received plain frame: {"action":"NODE_ACK","devID":"K2_AB1234"}')
+    assert out.mask("Discovered K2 devID=K2_AB1234") == "Discovered K2 devID=***"
+
+
+def test_output_with_an_unsupported_character(monkeypatch):
+    buffer = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buffer, encoding="cp1252"))
+    out = tool.Output()
+    out("caf\xe9 \u53a8")
+    assert buffer.getvalue().rstrip().endswith(rb"caf\xe9 \u53a8")
+    assert not out.closed
 
 
 def test_a_command_is_required(capsys):
@@ -172,10 +200,93 @@ def test_watch_keeps_polling(fake_hub, capsys):
 
 
 def test_test_alarm(fake_hub, capsys):
-    args = ["k1", "test", "1", *K1_ARGS, *FAST, "--duration", "0.03"]
-    assert tool.main(args) == 0
-    assert fake_hub.actions == ["connect", ("test", 1), ("silence", 1), "disconnect"]
+    assert tool.main([*TEST, "--duration", "0.03"]) == 0
+    assert fake_hub.actions == TESTED
     assert "poll: no changes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("slow", ["test_alarm", "get_devices"])
+@pytest.mark.parametrize("as_hub_error", [True, False])
+def test_alarm_is_silenced_in_time(fake_hub, slow, as_hub_error):
+    """A slow reply does not extend the test."""
+    sounding = None
+
+    async def wait(*_):
+        nonlocal sounding
+        if slow == "get_devices" and ("test", 1) not in fake_hub.actions:
+            return fake_hub.devices
+        if ("silence", 1) in fake_hub.actions:
+            return fake_hub.devices
+        sounding = time.monotonic()
+        try:
+            await asyncio.sleep(20)
+        except asyncio.CancelledError:
+            if as_hub_error:
+                # Like the K1 does
+                raise HubConnectionError("stopped") from None
+            raise
+
+    setattr(fake_hub, slow, wait)
+    assert tool.main([*TEST, "--duration", "0.05"]) == 0
+    assert time.monotonic() - sounding < 5
+    assert fake_hub.actions[-2:] == [("silence", 1), "disconnect"]
+
+
+@pytest.mark.parametrize("duration", ["nan", "inf", "-inf", "0", "-1", "x"])
+def test_invalid_duration(duration):
+    with pytest.raises(SystemExit):
+        tool.main([*TEST, f"--duration={duration}"])
+
+
+def test_closed_output_does_not_keep_the_alarm_on(fake_hub, monkeypatch):
+    """The output can be sent to a program that stops."""
+
+    def closed(*_, **__):
+        if ("test", 1) in fake_hub.actions:
+            raise BrokenPipeError
+
+    monkeypatch.setattr("builtins.print", closed)
+    assert tool.main(TEST) == 1
+    assert fake_hub.actions == TESTED
+
+
+def test_closed_output_does_not_start_an_alarm(fake_hub, monkeypatch):
+    monkeypatch.setattr("builtins.print", Mock(side_effect=BrokenPipeError))
+    assert tool.main(TEST) == 1
+    assert fake_hub.actions == ["connect", "disconnect"]
+
+
+@pytest.mark.parametrize("command", ["test", "silence"])
+def test_ctrl_c_while_silencing(fake_hub, command):
+    """The command is sent again, and the tool stops after that."""
+    silence = fake_hub.silence_alarm
+
+    async def interrupted(device_id):
+        fake_hub.silence_alarm = silence
+        asyncio.current_task().cancel()
+        await asyncio.sleep(1)
+
+    fake_hub.silence_alarm = interrupted
+    args = ["k1", command, "1", *K1_ARGS, *FAST]
+    if command == "test":
+        args += ["--duration", "0.01"]
+    with pytest.raises(asyncio.CancelledError):
+        tool.main(args)
+    assert fake_hub.actions[-2:] == [("silence", 1), "disconnect"]
+
+
+@pytest.mark.parametrize("error", [HubConnectionError("timeout"), KeyError("params")])
+def test_silence_is_tried_again(fake_hub, capsys, error):
+    fake_hub.silence_alarm = AsyncMock(side_effect=[error, None])
+    assert tool.main([*TEST, "--duration", "0.01"]) == 0
+    assert fake_hub.silence_alarm.await_count == 2
+    assert "WARNING: could not silence the alarm" in capsys.readouterr().out
+
+
+def test_k1_silence_does_not_need_the_devices(fake_hub):
+    fake_hub.get_devices = AsyncMock(side_effect=HubConnectionError("timeout"))
+    assert tool.main(["k1", "silence", "1", *K1_ARGS, *FAST]) == 0
+    assert fake_hub.actions == ["connect", ("silence", 1), "disconnect"]
 
 
 @pytest.mark.parametrize(
@@ -221,6 +332,7 @@ def test_actions(fake_hub, args, action):
     ("args", "error"),
     [
         (["test", "9"], "There is no supported device 9"),
+        (["rename", "9", "Hall"], "There is no supported device 9"),
         (["socket", "1", "on"], "Device 1 is not a socket"),
     ],
 )
@@ -230,10 +342,28 @@ def test_wrong_device(fake_hub, capsys, args, error):
     assert f"Error: {error}" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name", ["", "a name that is too long", "\U0001f525"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "a name that is too long",
+        "\U0001f525",
+        # Valid GBK, but the checksum fails
+        "\u53a8\u623f",
+        "a$b",
+        "@home",
+    ],
+)
 def test_invalid_name(name):
     with pytest.raises(SystemExit):
         tool.main(["k1", "rename", "1", name, *K1_ARGS])
+
+
+@pytest.mark.parametrize("name", ["15 characters !", "me@home", "caf\xe9"])
+def test_valid_name_is_stored_unchanged(name):
+    argv = {"device_name": tool.device_name(name)}
+    set_device_name(argv)
+    assert get_string_from_ascii(argv["device_name"][:32]) == name
 
 
 def test_unexpected_error_hides_secrets(fake_hub, capsys):
@@ -302,6 +432,16 @@ def test_k1_raw_frames(k1_port, capsys):
     assert tool.main([*args, "--raw", "--show-secrets"]) == 0
     assert API_KEY in capsys.readouterr().out
 
+    # The options of an earlier run do not stay
+    assert tool.main(args) == 0
+    output = capsys.readouterr().out
+    assert "sent" not in output
+    assert API_KEY not in output
+    assert tool.main([*args, "--raw"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("sent IOT_KEY?") == 1
+    assert API_KEY not in output
+
 
 def test_k1_api_key_is_not_on_the_command_line(monkeypatch):
     with patch.object(tool, "K1Hub", side_effect=HubConnectionError) as hub_class:
@@ -342,6 +482,36 @@ def test_k2_shows_devices_without_support(k2_gateway, capsys):
     output = capsys.readouterr().out
     assert "1 (-): FIRE_ALARM" in output
     assert "type 0FFF is not supported" in output
+
+
+def test_k2_shows_only_devices_of_the_last_update(k2_gateway, capsys):
+    known = parse_status_record("0100134064AAFF")
+    unknown = parse_status_record("020FFF4064AAFF")
+    updates = [{1: known, 2: unknown}, {2: unknown}, {1: known}]
+
+    async def sync_devices(self):
+        # The gateway keeps each device it has seen
+        self._devices = {1: known, 2: unknown}
+        return updates.pop(0)
+
+    with patch.object(K2Gateway, "sync_devices", sync_devices):
+        assert tool.main(["k2", "watch", *K2_ARGS, *FAST, "--count", "2"]) == 0
+    lines = [line[24:] for line in capsys.readouterr().out.splitlines()]
+    assert lines[-3] == "poll: 1 is not reported"
+    assert lines[-2].startswith("poll: 1 (-): FIRE_ALARM")
+    assert lines[-1] == "poll: 2 is not reported"
+
+
+def test_k2_silence_needs_a_known_device(k2_gateway, capsys):
+    assert tool.main(["k2", "silence", "1", *K2_ARGS, *FAST]) == 0
+    assert [call.args for call in k2_gateway.call_args_list] == [(1, "50000000")]
+    assert tool.main(["k2", "silence", "9", *K2_ARGS, *FAST]) == 1
+    assert "There is no supported device 9" in capsys.readouterr().out
+
+
+def test_k2_raw_log_is_restored(k2_gateway):
+    assert tool.main(["k2", "devices", *K2_ARGS, "--raw"]) == 0
+    assert logging.getLogger("elro").level == logging.NOTSET
 
 
 def test_k2_test_alarm(k2_gateway):
@@ -412,6 +582,13 @@ def test_k2_search(k2_gateway, capsys):
         assert tool.main(["k2", "devices"]) == 1
     with pytest.raises(SystemExit):
         tool.main(["k2", "devices", "--host", "192.0.2.1"])
+
+
+def test_k2_discover_hides_another_form_of_id(capsys):
+    gateways = AsyncMock(return_value=[K2Gateway("192.0.2.1", "K2_AB1234")])
+    with patch.object(tool, "discover_gateways", gateways):
+        assert tool.main(["k2", "discover"]) == 0
+    assert "Found *** at 192.0.2.1" in capsys.readouterr().out
 
 
 def test_k2_discover(capsys):
