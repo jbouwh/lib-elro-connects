@@ -296,9 +296,9 @@ async def test_get_device_names(mock_k1_connector):
 @pytest.mark.parametrize(
     ("id", "name", "device_name_hex"),
     [
-        (1, "Barn", "40404040404040404040404261726e24CEE0"),
-        (2, "Kitchen", "40404040404040404b69746368656e24126C"),
-        (3, "First floor", "40404040466972737420666c6f6f7224581E"),
+        (1, "Barn", "40404040404040404040404261726e24DAF2"),
+        (2, "Kitchen", "40404040404040404b69746368656e2493AE"),
+        (3, "First floor", "40404040466972737420666c6f6f7224390D"),
     ],
 )
 async def test_set_device_name(mock_k1_connector, id, name, device_name_hex):
