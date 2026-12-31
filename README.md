@@ -39,7 +39,7 @@ These devices are supported with a K1:
 | Window and door sensor | Elro SF40MA11 |
 
 The BASE smart home gateway SWM188A and the Siterwell GS198 might work as a K1.
-Both have not been tested.
+Both have not been tested. The version GS198A-C works as a K2, see below.
 
 ## Command line tool
 
@@ -121,8 +121,11 @@ The scripts in the `examples` folder keep working. `socket_demo.py` does the sam
 `send`, with `k2` in front of the IP address for a K2:
 
 ```bash
+# Switch socket 3 of a K1 on
 python examples/socket_demo.py 192.168.1.10 ST_xxxxxxxxxxxx 3 0101
-python examples/socket_demo.py k2 192.168.1.10 ST_xxxxxxxxxxxx 3 0101
+
+# Silence alarm 3 of a K2
+python examples/socket_demo.py k2 192.168.1.10 ST_xxxxxxxxxxxx 3 50
 ```
 
 The scripts do not hide the connector ID and API key. Check their output before you
