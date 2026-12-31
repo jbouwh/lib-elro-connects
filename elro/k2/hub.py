@@ -166,9 +166,13 @@ class K2Hub(ElroHub):
         return lambda: self.gateway.remove_update_callback(_update)
 
     async def _action(self, device_id: int, attribute: str) -> None:
+        await self._restore_connection()
+        # The hub ignores a command without an error if it is not activated
+        if not self.gateway.activated and not await self.gateway.activate():
+            raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        # Looked up last, the device can be replaced while waiting for the hub
         device = self.gateway.devices.get(device_id)
         action = getattr(device.profile, attribute) if device else None
         if action is None:
             raise UnsupportedError(f"Device {device_id} does not support this")
-        await self._restore_connection()
         self.gateway.send_device_action(device_id, action)

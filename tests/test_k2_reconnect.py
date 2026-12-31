@@ -12,6 +12,7 @@ from elro.k2.hub import K2Hub
 from elro.k2.protocol import decrypt_message, encrypt_message
 
 HUB_ID = "ST_1234567890"
+OTHER_ID = "ST_0987654321"
 SILENCE = "50000000"
 
 
@@ -20,6 +21,8 @@ class FakeK2(asyncio.DatagramProtocol):
 
     def __init__(self):
         self.silent = False
+        # Called when the hub is activated
+        self.on_ping = None
         self.actions = asyncio.Queue()
         self.pings = 0
 
@@ -31,7 +34,12 @@ class FakeK2(asyncio.DatagramProtocol):
         if request is None or self.silent:
             return
         if request["action"] == "IOT_KEY?":
+            if request["devID"] == OTHER_ID:
+                self.reply(addr, "NODE_ACK", OTHER_ID, CMD_CODE=0)
+                return
             self.pings += 1
+            if self.on_ping:
+                self.on_ping(addr)
             self.reply(addr, "NODE_ACK", CMD_CODE=0)
             return
         message = request["msg"]
@@ -42,8 +50,8 @@ class FakeK2(asyncio.DatagramProtocol):
         elif message["CMD_CODE"] == 24:
             self.reply(addr, CMD_CODE=17, data_str1="", data_str2="NAME_OVER")
 
-    def reply(self, addr, action="NODE_SEND", **message):
-        reply = {"action": action, "devID": HUB_ID, "msg": message}
+    def reply(self, addr, action="NODE_SEND", hub_id=HUB_ID, **message):
+        reply = {"action": action, "devID": hub_id, "msg": message}
         self.transport.sendto(encrypt_message(json.dumps(reply)), addr)
 
 
@@ -140,3 +148,42 @@ async def test_disconnect_while_connecting_again(k2, hub):
     with pytest.raises(HubConnectionError):
         await command
     assert not transport_mod.shared_socket_is_open()
+
+
+async def test_command_after_a_failed_update_activates_the_hub(k2, hub):
+    k2.silent = True
+    with pytest.raises(HubConnectionError):
+        await hub.get_devices()
+    # The socket is still open, but the hub would ignore the command
+    with pytest.raises(HubConnectionError, match="does not respond"):
+        await hub.silence_alarm(1)
+    k2.silent = False
+    pings = k2.pings
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+    assert k2.pings == pings + 1
+
+
+async def test_new_socket_of_another_hub(k2, hub):
+    other = K2Hub("127.0.0.1", OTHER_ID)
+    await other.connect()
+    await lose_socket()
+    await other._restore_connection()
+    assert transport_mod.shared_socket_is_open()
+    # The hub does not know the new socket yet
+    pings = k2.pings
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+    assert k2.pings == pings + 1
+    await other.disconnect()
+
+
+async def test_device_is_replaced_while_connecting_again(k2, hub):
+    await lose_socket()
+    # A report of another type of device in the same slot, just before the reply
+    k2.on_ping = lambda addr: k2.reply(
+        addr, CMD_CODE=19, data_str1="00010018", data_str2="0464AA00"
+    )
+    await hub.silence_alarm(1)
+    assert hub.gateway.devices[1].profile.mute_action == "02500000"
+    assert await asyncio.wait_for(k2.actions.get(), 2) == "02500000"
