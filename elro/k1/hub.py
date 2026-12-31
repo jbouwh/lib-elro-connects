@@ -37,6 +37,18 @@ from elro.utils import get_device_states, update_state_data
 _LOGGER = logging.getLogger(__name__)
 
 
+def _is_news(known: DeviceData | None, state: DeviceData) -> bool:
+    """Return if a status is an alarm of a new device, or differs from the last."""
+    if known is None:
+        return state[ATTR_DEVICE_STATE] in STATES_ON
+    # The frame itself differs for the same status, a socket only in its value
+    return any(
+        known.get(key) != value
+        for key, value in state.items()
+        if key != "device_status_data"
+    )
+
+
 class K1Hub(ElroHub):
     """Elro Connects K1 (SF40GA) hub."""
 
@@ -103,14 +115,8 @@ class K1Hub(ElroHub):
             self._reports += 1
             self._last_reports[device_id] = (self._reports, state)
             # get_devices returns the answers to its request. Report an alarm or
-            # another new state right away, the next status can come before
-            # get_devices returns
-            device_state = state[ATTR_DEVICE_STATE]
-            if requested and (
-                device_state not in STATES_ON
-                if known is None
-                else device_state == known[ATTR_DEVICE_STATE]
-            ):
+            # a change right away, the next status can come before it returns
+            if requested and not _is_news(known, state):
                 continue
             for listener in tuple(self._listeners):
                 try:

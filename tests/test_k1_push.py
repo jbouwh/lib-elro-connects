@@ -215,6 +215,25 @@ async def test_composed_alarm(
     assert updates[0][1]["device_type"] == device_type
 
 
+async def test_alarm_that_ends_during_the_first_request(hub, k1, updates):
+    k1.statuses = [status(2, STATUS_ALARM), status(2, STATUS_CLEAR), STATUS_END]
+    devices = await hub.get_devices()
+    assert states(updates) == [(2, STATE_TEST_ALARM), (2, STATE_NORMAL)]
+    assert devices[2]["device_state"] == STATE_NORMAL
+
+
+async def test_socket_that_switches_during_a_request(hub, k1, updates):
+    """The state of a socket is always normal, it is on or off in the value."""
+    off, on = status(3, "04FF0100", "1200"), status(3, "04FF0101", "1200")
+    k1.statuses = [off, STATUS_END]
+    await hub.get_devices()
+    assert updates == []
+    k1.statuses = [on, off, STATUS_END]
+    devices = await hub.get_devices()
+    assert [data["device_value"] for _, data in updates] == ["on", "off"]
+    assert devices[3]["device_value"] == "off"
+
+
 async def test_alarm_that_lasts(hub, k1, updates):
     """An alarm in each answer is reported once, and returned each time."""
     await hub.get_devices()
