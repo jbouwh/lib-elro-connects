@@ -6,7 +6,13 @@ from collections.abc import Callable
 import logging
 from typing import Any
 
-from elro.device import ALARM_FIRE, ALARM_SMOKE, ATTR_DEVICE_STATE, ATTR_DEVICE_TYPE
+from elro.device import (
+    ALARM_FIRE,
+    ALARM_SMOKE,
+    ATTR_DEVICE_STATE,
+    ATTR_DEVICE_TYPE,
+    STATES_ON,
+)
 from elro.hub import (
     DeviceData,
     DeviceListener,
@@ -96,10 +102,14 @@ class K1Hub(ElroHub):
             _, known = self._last_reports.get(device_id, (0, None))
             self._reports += 1
             self._last_reports[device_id] = (self._reports, state)
-            # get_devices returns the answers to its request. Report a new state
-            # right away, the next status can come before get_devices returns
+            # get_devices returns the answers to its request. Report an alarm or
+            # another new state right away, the next status can come before
+            # get_devices returns
+            device_state = state[ATTR_DEVICE_STATE]
             if requested and (
-                known is None or known[ATTR_DEVICE_STATE] == state[ATTR_DEVICE_STATE]
+                device_state not in STATES_ON
+                if known is None
+                else device_state == known[ATTR_DEVICE_STATE]
             ):
                 continue
             for listener in tuple(self._listeners):

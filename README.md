@@ -98,6 +98,10 @@ and API key.
 A K1 reports its API key itself. If that key is missing or wrong, add
 `--ask-api-key` to enter it.
 
+On a K1, `test` only sounded the device itself, at a low volume. With the test button
+on the device, all linked alarms sounded as well, at full volume in the end. This was
+seen with the fire alarms of one K1.
+
 ### Send a code to a device
 
 `send` sends a code of 1 to 8 hex digits, zeros are added to it. The device does not

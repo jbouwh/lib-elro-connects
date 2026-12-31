@@ -9,7 +9,14 @@ import pytest
 
 from elro import __main__ as tool
 from elro.command import GET_ALL_EQUIPMENT_STATUS
-from elro.device import STATE_NORMAL, STATE_TEST_ALARM, STATES_ON
+from elro.device import (
+    STATE_ALARM,
+    STATE_FIRE_ALARM,
+    STATE_NORMAL,
+    STATE_TEMPERATURE_ALARM,
+    STATE_TEST_ALARM,
+    STATES_ON,
+)
 from elro.hub import HubConnectionError
 from elro.k1.hub import K1Hub
 from elro.utils import parse_alarm_report
@@ -158,6 +165,63 @@ async def test_alarm_between_requests(hub, k1, updates):
     assert data["device_state"] in STATES_ON
     assert data["device_type"] == "FIRE_ALARM"
     assert (data["signal"], data["battery"], data["name"]) == (4, 35, "Attic")
+
+
+# Composed frames: what a K1 sends for a real alarm was not recorded yet
+@pytest.mark.parametrize("request_first", [True, False])
+@pytest.mark.parametrize("command", [19, 25])
+@pytest.mark.parametrize(
+    ("type_code", "device_type"),
+    [
+        ("0013", "FIRE_ALARM"),
+        ("0009", "SMOKE_ALARM"),
+        ("0011", "HEAT_ALARM"),
+        ("000E", "CO_ALARM"),
+        ("000A", "GAS_ALARM"),
+        ("0012", "WATER_ALARM"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("code", "state"),
+    [
+        ("55", STATE_ALARM),
+        ("19", STATE_FIRE_ALARM),
+        ("22", STATE_FIRE_ALARM),
+        ("18", STATE_TEMPERATURE_ALARM),
+        ("BB", STATE_TEST_ALARM),
+    ],
+)
+async def test_composed_alarm(
+    hub, k1, updates, code, state, type_code, device_type, command, request_first
+):
+    """Each alarm is reported once, between requests and in an answer."""
+    device_status = f"0423{code}00"
+    if command == 19:
+        alarm = status(2, device_status, type_code)
+    else:
+        content = f"000BAD0002{type_code}{device_status}0000"
+        alarm = frame(cmdId=25, answer_content=content)
+
+    if request_first:
+        await hub.get_devices()
+        k1.send(alarm)
+    else:
+        k1.statuses = [NORMAL[0], alarm, STATUS_END]
+        assert (await hub.get_devices())[2]["device_state"] == state
+    await wait_for(lambda: updates)
+
+    assert states(updates) == [(2, state)]
+    assert state in STATES_ON
+    assert updates[0][1]["device_type"] == device_type
+
+
+async def test_alarm_that_lasts(hub, k1, updates):
+    """An alarm in each answer is reported once, and returned each time."""
+    await hub.get_devices()
+    k1.statuses = [NORMAL[0], status(2, "04235500"), STATUS_END]
+    for _ in range(2):
+        assert (await hub.get_devices())[2]["device_state"] == STATE_ALARM
+    assert states(updates) == [(2, STATE_ALARM)]
 
 
 async def test_status_between_requests(hub, k1, updates):
