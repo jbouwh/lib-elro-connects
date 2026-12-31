@@ -19,10 +19,12 @@ The K1 code is based on an idea of Bas van den Berg, see
 Python 3.12 or higher is required.
 
 ```bash
-pip install lib-elro-connects
+pip install "lib-elro-connects>=0.7.0.0b3"
 ```
 
-Add `--pre` to install the latest pre-release.
+This README describes version 0.7, which is only available as a pre-release so
+far. Without the version you get 0.6, which has no K2 support, no command line tool
+and not the interface that is described below.
 
 ## Supported devices
 
