@@ -271,6 +271,9 @@ class K2Gateway:
             await self.disconnect()
         if self._transport is not None:
             _LOGGER.debug("Gateway %s is already connected", self._device_name)
+            if not self._activated:
+                # Also while an update is waiting for its ACK
+                await self.activate()
             return
         transport = await open_transport(self._device_name, self._on_message)
         self._transport = transport

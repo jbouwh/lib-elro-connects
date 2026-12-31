@@ -261,6 +261,20 @@ async def test_command_after_a_cancelled_activation(k2, hub):
     assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
 
 
+async def test_connect_again_during_an_update(k2, hub):
+    k2.silent = True
+    update = asyncio.ensure_future(hub.get_devices())
+    await asyncio.sleep(0.05)
+    connect = asyncio.ensure_future(hub.connect())
+    await asyncio.sleep(0.05)
+    # Answers the next ping
+    k2.silent = False
+    await connect
+    assert list(await update) == [1]
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
 async def test_send_code(k2, hub):
     # Also to an unknown device, and after the socket was lost
     await hub.send_code(9, "0101")
@@ -271,6 +285,9 @@ async def test_send_code(k2, hub):
     for code in ("", "xx", "010100000"):
         with pytest.raises(ValueError, match="hex digits"):
             await hub.send_code(1, code)
+    for device_id in (-1, 0x10000):
+        with pytest.raises(ValueError, match="two bytes"):
+            await hub.send_code(device_id, "0101")
     await hub.disconnect()
     with pytest.raises(HubConnectionError):
         await hub.send_code(1, "0101")

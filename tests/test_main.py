@@ -617,6 +617,24 @@ def test_invalid_code(model, code):
         tool.main([model, "send", "1", code, *K1_ARGS])
 
 
+@pytest.mark.parametrize("model", ["k1", "k2"])
+@pytest.mark.parametrize("command", [["silence"], ["send", "0101"]])
+@pytest.mark.parametrize("device_id", ["-1", "65536", "x"])
+def test_invalid_device_id(model, command, device_id):
+    args = [model, command[0], *K1_ARGS, "--", device_id, *command[1:]]
+    with pytest.raises(SystemExit):
+        tool.main(args)
+
+
+@pytest.mark.parametrize(("model", "limited"), [("k1", False), ("k2", True)])
+def test_send_help(model, limited, capsys):
+    with pytest.raises(SystemExit):
+        tool.main([model, "send", "-h"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "use the silence command." in text
+    assert ("only works for a known type" in text) is limited
+
+
 @pytest.mark.parametrize("device_id", [1, 2, 9])
 def test_k2_send(k2_gateway, device_id, capsys):
     args = ["k2", "send", str(device_id), "02bb", *K2_ARGS, *FAST]

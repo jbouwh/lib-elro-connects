@@ -528,6 +528,14 @@ def positive(value: str) -> float:
     return number
 
 
+def device_id(value: str) -> int:
+    """Return the ID of a device, the hubs use two bytes for it."""
+    number = int(value)
+    if not 0 <= number <= 0xFFFF:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 65535")
+    return number
+
+
 def device_code(value: str) -> str:
     """Return a code for a device with all its digits."""
     try:
@@ -581,7 +589,9 @@ def create_parser() -> argparse.ArgumentParser:
         help="seconds between two updates (default: %(default)s)",
     )
     device = argparse.ArgumentParser(add_help=False)
-    device.add_argument("device_id", type=int, help="ID of the device, see 'devices'")
+    device.add_argument(
+        "device_id", type=device_id, help="ID of the device, see 'devices'"
+    )
 
     k1_hub = argparse.ArgumentParser(add_help=False, parents=[hub])
     k1_hub.add_argument("--host", required=True, help="IP address of the hub")
@@ -646,7 +656,14 @@ def create_parser() -> argparse.ArgumentParser:
             parents=[device, hub_options, polling],
             help="send a hex code to a device, this can SOUND an alarm",
             description="Send a hex code to a device and show the state after it. This"
-            " can SOUND an alarm, that is not silenced: use the silence command.",
+            " can SOUND an alarm, that is not silenced: use the silence command."
+            + (
+                " That only works for a known type of device. For another one, code 50"
+                " silences most alarms, but make sure that you can stop the alarm on"
+                " the device itself."
+                if model == "k2"
+                else ""
+            ),
         )
         send.add_argument(
             "code",

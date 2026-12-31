@@ -160,6 +160,8 @@ class K2Hub(ElroHub):
     async def send_code(self, device_id: int, code: str) -> None:
         """Send a hex code of at most 8 digits to a device."""
         code = complete_code(code)
+        if not 0 <= device_id <= 0xFFFF:
+            raise ValueError("A device ID has at most two bytes")
         await self._confirm_session()
         self.gateway.send_device_action(device_id, code)
 
