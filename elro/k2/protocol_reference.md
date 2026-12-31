@@ -180,7 +180,7 @@ The name has at most 15 GBK bytes. It cannot contain `$` or start with `@`, as i
 back. A client has to ask for the names again to see the result. A name that is missing in that
 answer is no proof that renaming failed, see "Name sync" above.
 
-[SmDetailActivity]: https://github.com/Siterwell/familywell-lidl-android/blob/HEAD/branch/lidl/app/src/main/java/me/hekr/sthome/equipment/detail/SmDetailActivity.java
+[SmDetailActivity]: https://github.com/Siterwell/familywell-lidl-android/blob/6218fdd314a031c4745e71f101061065cc27bbfc/branch/lidl/app/src/main/java/me/hekr/sthome/equipment/detail/SmDetailActivity.java
 
 ### Full connection sequence (confirmed)
 
@@ -497,6 +497,51 @@ python3 tools/k2_udp_probe.py --no-discover --gateway-ip <ip> --device-name <dev
 ```
 
 For using smoke detectors as HA sirens, this gives a plausible `turn_on` command: `CMD_CODE 1`, sub-device id, action `BB000000` for common smoke detectors. The required `turn_off` behavior is less certain: detector mute is likely `50000000`, while gateway-wide silence is `0000`/`00000000`. Both should be tested with real hardware before exposing this as a HA siren entity.
+
+## Switching a socket (CMD_CODE 1)
+
+**Not confirmed on a K2.** No frame of a K2 with a socket was captured, and the codes that the K2
+app sends are not known. The library uses those of the K1:
+
+```text
+CMD_CODE = 1
+rev_str1 = sub-device id as 2-byte hex
+rev_str2 = 01010000 (on) or 01000000 (off)
+rev_str3 = empty
+```
+
+It reads the state from `deviceStatus[6:8]`: `01` is on and `00` is off. On a K1, `deviceStatus` is
+`04FF0101` for a socket that is on, and `04FF0100` for one that is off.
+
+What this is based on:
+
+- The [manual of the K2] lists the plug-in switch SF40PLE (SF40PLF in France) as a device for it.
+  The K1 codes in this library were added for the SF40PL.
+- For the K1 the vendor published the source of a related app. [SocketNewActivity] uses `01010000`
+  for on, `01000000` for off and `0100FF00` to toggle in a scene. [SocketDetailActivity] sends
+  `0101ffff` and `0100ffff` for its button, and reads the state from `deviceStatus[6:8]`.
+- Command 1 has the same number and fields on both hubs, and so has the 8-character status. The code
+  to test an alarm, `17000000` or `BB000000`, is also the same.
+
+One source differs: the [openHAB binding] for the K1 sends `0100FFFF` for on and `0101FFFF` for off,
+and reads the state from `deviceStatus[4:6]`. This does not match the K1 status above.
+
+If a K2 does not react, try `0101FFFF` and `0100FFFF` with the `send` command of `python -m elro`.
+The codes are only set in `SOCKET_ON_CODE` and `SOCKET_OFF_CODE` in `elro/k2/hub.py`.
+
+Types that the library sees as a socket:
+
+| Type | Socket | Reason |
+| --- | --- | --- |
+| `200` | yes | Type of a socket on a K1. Not in the K2 app, but it has no other meaning there |
+| `214` | yes | Socket in the K2 app. On a K1 this is a dimming module |
+| `218` | yes | Socket in the K2 app, not used on a K1 |
+| `18`, `19` | no | Socket in the K2 app, but a hub reports a type with 4 characters: `0018` is a CO2 detector and `0019` a CO alarm |
+
+[manual of the K2]: https://www.elro.eu/media/wysiwyg/manuals/SF50GA_MN_EN_V7.pdf
+[SocketNewActivity]: https://github.com/Siterwell/familywell-lidl-android/blob/6218fdd314a031c4745e71f101061065cc27bbfc/branch/lidl/app/src/main/java/me/hekr/sthome/model/newstyle/SocketNewActivity.java
+[SocketDetailActivity]: https://github.com/Siterwell/familywell-lidl-android/blob/6218fdd314a031c4745e71f101061065cc27bbfc/branch/lidl/app/src/main/java/me/hekr/sthome/equipment/detail/SocketDetailActivity.java
+[openHAB binding]: https://github.com/openhab/openhab-addons/blob/main/bundles/org.openhab.binding.elroconnects/src/main/java/org/openhab/binding/elroconnects/internal/devices/ElroConnectsDevicePowerSocket.java
 
 ## Pairing (adding a sub-device)
 
@@ -832,7 +877,8 @@ Deliberately not guessed at — treat as opaque rather than inventing semantics:
 
 - **`deviceStatus[6:8]`** varies per device (`55`, `34`, `9E` observed) and is not surfaced
   anywhere in the vendor app UI. Preserved as `raw_status` for diagnostics; decode it only if a
-  pattern emerges across a wider device corpus.
+  pattern emerges across a wider device corpus. For a socket the library reads it as on or off, like
+  on a K1. See "Switching a socket".
 - **Does `CMD_CODE 54` with CRC `00020000` always return the full device list?** It matches the
   app's empty-cache behaviour and holds for three devices, but has not been confirmed with a
   larger installation.

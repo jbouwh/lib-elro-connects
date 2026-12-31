@@ -71,7 +71,7 @@ Disable the integration in Home Assistant while you use the tool:
 | `watch` | K1, K2 | Show the devices and follow their state, until you press Ctrl+C. A line with `push:` is a change that the hub reported |
 | `test DEVICE_ID` | K1, K2 | **Sound the alarm** of a device, and silence it after 10 seconds |
 | `silence DEVICE_ID` | K1, K2 | Silence the alarm of a device |
-| `socket DEVICE_ID on\|off` | K1 | Switch a socket |
+| `socket DEVICE_ID on\|off` | K1, K2 | Switch a socket. The state is read back from the hub up to 3 times, and the exit code is 1 if it does not report the new state |
 | `send DEVICE_ID CODE` | K1, K2 | Send a hex code to a device, see below |
 | `rename DEVICE_ID NAME` | K1, K2 | Change the name of a device. On a K2 the name is read back from the hub, see below |
 | `discover` | K2 | Search for hubs |
@@ -132,7 +132,7 @@ try a code.
 
 | Code | Hub | Action |
 | -- | -- | -- |
-| `0101`, `0100` | K1 | Switch a socket on or off |
+| `0101`, `0100` | K1, K2 | Switch a socket on or off. Not confirmed on a K2 |
 | `17` | K1, K2 | Test a fire alarm, and some smoke alarms |
 | `BB` | K1, K2 | Test most other alarms |
 | `50` | K2 | Silence most alarms |
@@ -201,7 +201,7 @@ asyncio.run(main())
 | `get_devices()` | K1, K2 | Return the devices by device ID |
 | `test_alarm(device_id)` | K1, K2 | Sound the alarm of a device |
 | `silence_alarm(device_id)` | K1, K2 | Silence the alarm of a device |
-| `set_socket(device_id, on)` | K1 | Switch a socket |
+| `set_socket(device_id, on)` | K1, K2 | Switch a socket |
 | `send_code(device_id, code)` | K1, K2 | Send a hex code of at most 8 digits to a device. It is not checked, and can sound an alarm |
 | `set_name(device_id, name)` | K1, K2 | Change the name of a device, see the limits below |
 | `add_listener(listener)` | K1, K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
@@ -217,17 +217,20 @@ asyncio.run(main())
 - A water alarm can stay in alarm after it is dry and silent. It can be needed to take
   its battery out for a moment.
 - Call `get_devices()` before `test_alarm()`, and on a K2 also before
-  `silence_alarm()`. The command depends on the type of the device, and an unknown
-  device raises `UnsupportedError`.
+  `silence_alarm()` and `set_socket()`. The command depends on the type of the
+  device, and an unknown device raises `UnsupportedError`.
 - The methods raise `HubConnectionError` if the hub cannot be reached, and
   `UnsupportedError` if the hub or device does not support the action. Both are a
   `HubError`.
 - `send_code()` raises a `ValueError`, which is not a `HubError`, if the code does
   not have 1 to 8 hex digits. On a K2 it also does so for a device ID outside 0 to
   65535.
-- On a K2, `test_alarm()`, `silence_alarm()` and `send_code()` only send the
-  command. The hub does not confirm it, so there is no error if the command does
-  not arrive.
+- On a K2, `test_alarm()`, `silence_alarm()`, `set_socket()` and `send_code()` only
+  send the command. The hub does not confirm it, so there is no error if the command
+  does not arrive.
+- `set_socket()` works for a K2 from version `0.7.0.0b4`. The `device_value` of a
+  socket is `on` or `off`: call `get_devices()` after `set_socket()` to see if the
+  socket was switched.
 - A name has at most 15 bytes in the GBK encoding, in which characters like `é` take
   2 bytes. It cannot be empty, have a `$` or start with `@`. On a K1 it also cannot
   have characters above U+00FF, such as Chinese ones. On a K2, `set_name()` raises an
@@ -278,7 +281,7 @@ of that hub for the test button of a smoke alarm. Not known yet is:
 - what the hub sends for a real alarm
 - if `get_devices()` reports an alarm as long as it lasts. If it does not, the
   state returns to `NORMAL` at the next call
-
-Sockets are not supported on a K2.
+- if a socket can be switched with the codes of a K1, and reports its state in the
+  same way
 
 Test results are welcome, see [Share the output](#share-the-output).
