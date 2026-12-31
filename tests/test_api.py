@@ -59,6 +59,12 @@ MOCK_SET_EQUIPMENT_RESPONSE = [
 ]
 
 
+MOCK_SYNC_FINISHED = {
+    GET_ALL_EQUIPMENT_STATUS["cmd_id"]: MOCK_DEVICE_STATUS_RESPONSE[-1],
+    GET_DEVICE_NAMES["cmd_id"]: MOCK_GET_DEVICE_NAME_RESPONSE[-1],
+}
+
+
 class K1Mock(K1):
     """Mock class."""
 
@@ -450,6 +456,8 @@ class FakeHub(asyncio.DatagramProtocol):
         """Initialize the responses, no response is sent for None."""
         self.auth_response = auth_response
         self.command_response = command_response
+        # Sent first, one by one: the next after an acknowledgement
+        self.command_responses = []
         self.connects = 0
 
     def connection_made(self, transport):
@@ -461,6 +469,8 @@ class FakeHub(asyncio.DatagramProtocol):
         if data.startswith(b"IOT_KEY?"):
             self.connects += 1
             response = self.auth_response
+        elif self.command_responses:
+            response = self.command_responses.pop(0)
         elif data == b"APP_answer_OK":
             return
         else:
@@ -521,6 +531,43 @@ async def test_failure_closes_socket(start_hub, auth_response):
         assert transports[-1].is_closing()
     # Each command starts with a new session
     assert hub.connects == len(transports) == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "response", "error"),
+    [
+        pytest.param(GET_ALL_EQUIPMENT_STATUS, b"{}", KeyError, id="no params"),
+        pytest.param(GET_ALL_EQUIPMENT_STATUS, b"[]", TypeError, id="no object"),
+        pytest.param(
+            GET_ALL_EQUIPMENT_STATUS,
+            b'{"params": {"data": {"cmdId": 19, "device_name": "0013"}}}',
+            KeyError,
+            id="no device status",
+        ),
+        pytest.param(
+            GET_DEVICE_NAMES,
+            b'{"params": {"data": {"cmdId": 17, "answer_content": "0001%b"}}}'
+            % (b"40" * 15 + b"xx"),
+            ValueError,
+            id="invalid hex in device name",
+        ),
+    ],
+)
+async def test_invalid_reply_closes_socket(start_hub, command, response, error):
+    """Test the error of an invalid reply is raised, without an open socket."""
+    finished = MOCK_SYNC_FINISHED[command["cmd_id"]]
+    hub, k1, transports = await start_hub(MOCK_AUTH_RESPONSE, finished)
+    hub.command_responses = [response, finished]
+    with pytest.raises(error) as exc_info:
+        await k1.async_process_command(command)
+    assert exc_info.type is error
+    assert [transport.is_closing() for transport in transports] == [True]
+    assert not k1._lock.locked()
+
+    # The next command starts with a new session
+    hub.command_responses.clear()
+    assert await k1.async_process_command(command) == {}
+    assert hub.connects == 2
 
 
 async def test_cancelled_connect_closes_socket(start_hub):
