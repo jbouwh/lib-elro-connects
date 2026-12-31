@@ -19,7 +19,7 @@ The K1 code is based on an idea of Bas van den Berg, see
 Python 3.12 or higher is required.
 
 ```bash
-pip install "lib-elro-connects>=0.7.0.0b4"
+pip install "lib-elro-connects>=0.7.0.0b5"
 ```
 
 This README describes version 0.7, which is only available as a pre-release so
