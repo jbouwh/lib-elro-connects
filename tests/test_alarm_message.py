@@ -16,7 +16,7 @@ from elro.k2.parser import parse_alarm_message
 HUB_ID = "ST_1234567890"
 IP = "192.0.2.1"
 
-# Sent by a hub when the test button of a GS198A-C smoke alarm was pressed
+# Sent by a GS198A-C hub when the test button of a smoke alarm was pressed
 TEST_FRAMES = [
     ("000CA100060013045317DF00C63A", 6, 4, 83),
     ("000CA10006001304531771007ABB", 6, 4, 83),

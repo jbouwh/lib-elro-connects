@@ -224,7 +224,7 @@ def _device_from_status(sub_id: int, raw_type: str, status: str) -> SubDevice:
 def parse_alarm_message(message: Any) -> SubDevice | None:
     """Parse the ``alarmMessage`` of an event frame into a SubDevice.
 
-    Layout, confirmed with the test button of a GS198A-C smoke alarm:
+    Layout, confirmed with a GS198A-C hub and the test button of a smoke alarm:
       [0:4]    unknown, "000C" in all frames seen
       [4:6]    event type: "AC" = scene, "BC" = reminder, else an event ("A1")
       [6:10]   sub_id, 0 for an event of the gateway itself

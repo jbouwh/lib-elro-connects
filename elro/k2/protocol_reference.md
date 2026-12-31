@@ -553,8 +553,8 @@ UDP messages seen by `UdpControlProxy` contain `msg`; the probe should log the r
   - Device type suffix `401` is repeater; then status uses `alarmMessage[14:24]`.
   - Status with bytes `status[2:4] == 00` is ignored.
 
-**Confirmed against hardware** for the test button of a Siterwell GS198A-C smoke alarm (type
-`013`). The frame has no `CMD_CODE`, and is acknowledged with code `11`:
+**Confirmed against hardware** for a Siterwell GS198A-C hub, with the test button of its smoke
+alarms (type `013`). The frame has no `CMD_CODE`, and is acknowledged with code `11`:
 
 ```json
 {"action": "NODE_SEND", "devID": "ST_1234567890", "msg": {"deviceID": 1, "alarmMessage": "000CA100060013045317DF00C63A"}}
@@ -644,7 +644,7 @@ Live example: sub 1 = `"04"` (4 bars), subs 2 and 3 = `"03"` (3 bars). Confirmed
 | `55` | **device alarm** — smoke/CO/heat/water triggered |
 | `50` | silenced |
 | `BB` | alert (matches BB test action code) |
-| `17` | test alarm (matches the `17` test action code), seen from a GS198A-C in an `alarmMessage` |
+| `17` | test alarm (matches the `17` test action code), seen in an `alarmMessage` of a GS198A-C hub |
 | `11` | fault / tamper |
 | other | offline / unknown |
 
