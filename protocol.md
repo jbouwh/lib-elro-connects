@@ -56,7 +56,7 @@ To change the name of the device, cmdId 5 can be used with the following json
 {"cmdId":5,"device_ID":1,"device_name":"40404040404040404b69746368656e2493AE"}
 ```
 
-To change the the name of the device, leading whitespace is required as `@` and the name is closed with a `$`. The name to use needs to encoded as hexadecimal. The hexadecimal string needs a CRC and that is placed at the end of the device_name. The CRC is 4 characters long. It is calculated over the hexadecimal text of the name in lower case, with the padding and the `$`, and not over the name itself.
+To change the the name of the device, leading whitespace is required as `@` and the name is closed with a `$`. The name to use needs to encoded as hexadecimal. The hexadecimal string needs a CRC and that is placed at the end of the device_name. The CRC is 4 characters long. It is calculated over the hexadecimal text of the name in lower case, with the padding and the `$`, and not over the name itself. One K1 was seen to accept a name with another CRC as well.
 
 Example device_name data: `40404040404040404b69746368656e2493AE`.
 
