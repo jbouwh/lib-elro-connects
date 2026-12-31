@@ -290,11 +290,11 @@ def set_device_name(argv: dict) -> None:
 def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
     """Decode an 8 character status, which K1 and K2 hubs share.
 
-    The status is SSBBXXVV: signal, battery, device state and device value.
+    The status is SSBBXXVV: signal, battery, device state and device value. An
+    alarm message can have a status without the value, which is left out then.
     A temperature sensor holds its temperature and humidity in XXVV.
     """
     device_state = status[4:6].upper()
-    device_value = int(status[6:8], 16)
     if device_state == "AA" and device_type != DeviceType.DOOR_WINDOW_SENSOR.name:
         state = STATE_NORMAL
     else:
@@ -305,10 +305,12 @@ def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
         "signal": int(status[0:2], 16),
         "battery": int(status[2:4], 16),
         "device_state": state,
-        # return hex device value if it is not known
-        "device_value": DEVICE_VALUE.get(device_value, hex(device_value)),
-        "device_value_data": device_value,
     }
+    if len(status) != 6:
+        device_value = int(status[6:8], 16)
+        # return hex device value if it is not known
+        data["device_value"] = DEVICE_VALUE.get(device_value, hex(device_value))
+        data["device_value_data"] = device_value
     if device_type == DeviceType.TEMPERATURE_SENSOR.name:
         data.update(_temperature_sensor_state(status))
     return data
@@ -329,15 +331,16 @@ class StatusReport(NamedTuple):
 def parse_alarm_report(message: Any) -> StatusReport | None:
     """Parse the hex message that a K1 or K2 hub sends for an alarm.
 
-    Layout, confirmed with the test button of a fire alarm on a K1 and of a smoke
-    alarm on a GS198A-C hub (K2):
-      [0:4]    "000B" (K1) or "000C" (K2), probably the number of bytes after it
+    Layout, confirmed with the test button of a fire alarm and a real water alarm on
+    a K1, and the test button of a smoke alarm on a GS198A-C hub (K2):
+      [0:4]    the number of bytes after it: "000B" or "000A" (K1), "000C" (K2)
       [4:6]    event type: "AC" = scene, "BC" = reminder, else an event
                ("AD" on the K1, "A1" on the K2)
       [6:10]   device ID, 0 for an event of the hub itself
       [10:14]  type code of the device
-      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed)
-      the rest unknown, probably a checksum
+      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed),
+               [14:20] in a message with "000A", which has no device value
+      the rest the CRC of the bytes before it (K1), or unknown (K2)
 
     Returns None for an event that is not about a device, and raises ValueError
     if the message cannot be decoded.
@@ -355,6 +358,8 @@ def parse_alarm_report(message: Any) -> StatusReport | None:
 
     type_code = message[10:14]
     end = 24 if type_code.endswith("401") else 22
+    if message[:4].upper() == "000A":
+        end = 20
     if len(message) < end:
         raise ValueError("too short")
     if type_code.upper() == "FFFF":

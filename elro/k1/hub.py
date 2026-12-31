@@ -11,6 +11,7 @@ from elro.device import (
     ALARM_SMOKE,
     ATTR_DEVICE_STATE,
     ATTR_DEVICE_TYPE,
+    ATTR_DEVICE_VALUE,
     STATES_ON,
 )
 from elro.hub import (
@@ -35,6 +36,8 @@ from elro.k1.command import (
 from elro.utils import get_device_states, update_state_data
 
 _LOGGER = logging.getLogger(__name__)
+
+_VALUES = {ATTR_DEVICE_VALUE, "device_value_data"}
 
 
 def _is_news(known: DeviceData | None, state: DeviceData) -> bool:
@@ -112,6 +115,10 @@ class K1Hub(ElroHub):
             return
         for device_id, state in states.items():
             _, known = self._last_reports.get(device_id, (0, None))
+            if known is not None and known[ATTR_DEVICE_TYPE] == state[ATTR_DEVICE_TYPE]:
+                # An alarm can come without the value
+                for key in _VALUES & known.keys():
+                    state.setdefault(key, known[key])
             self._reports += 1
             self._last_reports[device_id] = (self._reports, state)
             # get_devices returns the answers to its request. Report an alarm or

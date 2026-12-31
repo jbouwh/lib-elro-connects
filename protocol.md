@@ -127,11 +127,11 @@ Received when a device alarm goes of. The `answer_content` contains the device i
 
 | 000B    | AD   |   0003    | 0013        | 046419A5      | 51EA    |
 |---------|------|-----------|-------------|---------------|---------|
-| Unknown | Type | Device id | Device type | Device status | CRC     |
+| Length  | Type | Device id | Device type | Device status | CRC     |
 
-The Type can be AC or AD and has to do with how the data is parsed. At this moment only AD is supported. The CRC is the same as used by [MODIFY_EQUIPMENT_NAME](#MODIFY_EQUIPMENT_NAME) except the heximal representation of the values are reversed. That algorithm generates EA51 over the payload (000BAD00030013046419A5), and here 51EA is used. EA is crcHi (high?) and 51 is crcLo (low?).
+The Type can be AC or AD and has to do with how the data is parsed. At this moment only AD is supported. The CRC is calculated over the bytes before it, with `crc_maker_char` in `elro/utils.py`. This matches all messages that were recorded.
 
-This is not confirmed: the K1 also sent `000BAD00020013042317B1EB4E`, for which the algorithm generates DF87.
+`000B` is the number of bytes after it. A water alarm sent `000AAD00070012042F55475C`, which is one byte shorter: the device status `042F55` has no last byte.
 
 The K1 sends this message on its own, also between the replies to a request. It was recorded once, for the test button of a fire alarm:
 

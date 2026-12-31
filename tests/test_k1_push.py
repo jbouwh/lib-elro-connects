@@ -19,7 +19,7 @@ from elro.device import (
 )
 from elro.hub import HubConnectionError
 from elro.k1.hub import K1Hub
-from elro.utils import parse_alarm_report
+from elro.utils import crc_maker_char, parse_alarm_report
 
 HUB_ID = "ST_1234567890ab"
 CONNECT_REPLY = b"NAME:%b\nBIND:beef\nKEY:dead\n" % HUB_ID.encode()
@@ -30,6 +30,10 @@ ALARM_MESSAGE = "000BAD00020013042317B1EB4E"
 STATUS_ALARM = "042317B1"
 STATUS_CLEAR = "0423AA4D"
 STATUS_LATER = "0464AAFF"
+# Sent by a K1 when water alarm 7 got wet, this message has no device value
+WATER_MESSAGE = "000AAD00070012042F55475C"
+WATER_CLEAR = "0438AAFF"
+WATER_ALARM = "042F55FF"
 
 
 def frame(**data):
@@ -136,8 +140,44 @@ async def acknowledged(k1):
 
 def test_alarm_message_is_decoded():
     assert parse_alarm_report(ALARM_MESSAGE) == (2, "0013", STATUS_ALARM)
+    assert parse_alarm_report(WATER_MESSAGE) == (7, "0012", "042F55")
     # The example of protocol.md
     assert parse_alarm_report("000BAD00030013046419A551EA") == (3, "0013", "046419A5")
+
+
+@pytest.mark.parametrize(
+    "message", [ALARM_MESSAGE, WATER_MESSAGE, "000BAD00030013046419A551EA"]
+)
+def test_alarm_message_ends_with_a_crc(message):
+    """So these bytes are not a part of the status."""
+    assert crc_maker_char(message[:-4]) == message[-4:]
+
+
+async def test_water_alarm(hub, k1, updates):
+    """The frames of a real alarm, that the K1 kept reporting after it."""
+    k1.statuses = [status(7, WATER_CLEAR, "0012"), STATUS_END]
+    await hub.get_devices()
+
+    k1.send(frame(cmdId=25, answer_content=WATER_MESSAGE))
+    await wait_for(lambda: updates)
+    k1.statuses = [status(7, WATER_ALARM, "0012"), STATUS_END]
+    for _ in range(2):
+        assert (await hub.get_devices())[7]["device_state"] == STATE_ALARM
+
+    # The answers have the same status, with the last known value
+    ((device_id, data),) = updates
+    assert device_id == 7
+    assert data["device_type"] == "WATER_ALARM"
+    assert (data["device_state"], data["battery"]) == (STATE_ALARM, 47)
+    assert (data["device_value"], data["device_value_data"]) == ("0xff", 0xFF)
+
+
+async def test_alarm_without_a_known_value(hub, k1, updates):
+    await hub.connect()
+    k1.send(frame(cmdId=25, answer_content=WATER_MESSAGE))
+    await wait_for(lambda: updates)
+    assert states(updates) == [(7, STATE_ALARM)]
+    assert "device_value" not in updates[0][1]
 
 
 async def test_answers_are_not_reported(hub, updates):
@@ -167,7 +207,7 @@ async def test_alarm_between_requests(hub, k1, updates):
     assert (data["signal"], data["battery"], data["name"]) == (4, 35, "Attic")
 
 
-# Composed frames: what a K1 sends for a real alarm was not recorded yet
+# Composed frames: a real alarm was only recorded for a water alarm
 @pytest.mark.parametrize("request_first", [True, False])
 @pytest.mark.parametrize("command", [19, 25])
 @pytest.mark.parametrize(
