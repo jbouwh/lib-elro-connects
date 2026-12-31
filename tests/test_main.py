@@ -77,6 +77,8 @@ class FakeHub(ElroHub):
 
     async def set_socket(self, device_id, on):
         self.actions.append(("socket", device_id, on))
+        socket = self.devices[device_id] | {"device_value": "on" if on else "off"}
+        self.devices = self.devices | {device_id: socket}
 
     async def set_name(self, device_id, name):
         self.actions.append(("rename", device_id, name))
@@ -387,6 +389,43 @@ def test_actions(fake_hub, args, action):
     assert fake_hub.actions == ["connect", action, "disconnect"]
 
 
+SOCKET_ON = {2: {"device_type": "SOCKET", "device_state": "NORMAL"}}
+SOCKET_ON[2]["device_value"] = "on"
+SOCKET_OFF = {2: SOCKET_ON[2] | {"device_value": "off"}}
+SOCKET_LOST = {2: SOCKET_ON[2] | {"device_state": "OFFLINE"}}
+
+
+@pytest.mark.parametrize(
+    ("updates", "code"),
+    [
+        ([SOCKET_OFF, SOCKET_ON], 0),
+        # The hub can need some time
+        ([SOCKET_OFF, SOCKET_OFF, HubConnectionError("timeout"), SOCKET_ON], 0),
+        ([SOCKET_OFF, SOCKET_OFF, SOCKET_OFF, SOCKET_OFF], 1),
+        ([SOCKET_OFF, SOCKET_LOST, SOCKET_LOST, SOCKET_LOST], 1),
+        ([SOCKET_OFF, {}, {}, {}], 1),
+        # The state from before the command does not count
+        ([SOCKET_ON, *[HubConnectionError("timeout")] * 3], 1),
+    ],
+)
+def test_socket_is_read_back(fake_hub, capsys, updates, code):
+    fake_hub.updates = updates
+    fake_hub.set_socket = AsyncMock()
+    assert tool.main(["k1", "socket", "2", "on", *K1_ARGS, *FAST]) == code
+    assert not updates
+    fake_hub.set_socket.assert_awaited_once_with(2, True)
+    output = capsys.readouterr().out
+    assert ("The hub reports that socket 2 is on" in output) is (code == 0)
+    assert ("WARNING: the hub did not report" in output) is (code == 1)
+
+
+def test_socket_that_is_already_on(fake_hub, capsys):
+    fake_hub.updates = [SOCKET_ON]
+    assert tool.main(["k1", "socket", "2", "on", *K1_ARGS, *FAST]) == 0
+    assert fake_hub.actions == ["connect", ("socket", 2, True), "disconnect"]
+    assert "Socket 2 is already on" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("args", "error"),
     [
@@ -649,6 +688,32 @@ def test_k2_send(k2_gateway, device_id, capsys):
 def test_k2_device_without_an_alarm(k2_gateway, capsys):
     assert tool.main(["k2", "silence", "2", *K2_ARGS, *FAST]) == 1
     assert "does not support this" in capsys.readouterr().out
+    k2_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_k2_socket(k2_gateway, capsys, works):
+    records = {3: parse_status_record("03021440FF0100")}
+
+    def switch(device_id, code):
+        if works:
+            records[device_id] = parse_status_record(f"03021440FF{code[:4]}")
+
+    k2_gateway.side_effect = switch
+    with (
+        patch.object(K2Gateway, "sync_devices", AsyncMock(return_value=records)),
+        patch.object(K2Gateway, "devices", records),
+    ):
+        args = ["k2", "socket", "3", "on", *K2_ARGS, *FAST]
+        assert tool.main(args) == (0 if works else 1)
+    k2_gateway.assert_called_once_with(3, "01010000")
+    output = capsys.readouterr().out
+    assert ("The hub reports that socket 3 is on" in output) is works
+
+
+def test_k2_socket_refuses_another_device(k2_gateway, capsys):
+    assert tool.main(["k2", "socket", "1", "on", *K2_ARGS, *FAST]) == 1
+    assert "Device 1 is not a socket" in capsys.readouterr().out
     k2_gateway.assert_not_called()
 
 

@@ -2,16 +2,24 @@
 
 import asyncio
 import dataclasses
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
 from elro.command import SILENCE_ALARM, TEST_ALARM, TEST_ALARM_ALT
-from elro.device import STATE_OFFLINE, device_type_name
+from elro.device import (
+    DEVICE_VALUE_OFF,
+    DEVICE_VALUE_ON,
+    SOCKET,
+    STATE_OFFLINE,
+    device_type_name,
+)
 from elro.hub import UnsupportedError
 from elro.k1.hub import K1Hub
 from elro.k2 import gateway as gateway_mod
-from elro.k2.hub import K2Hub, device_data
+from elro.k2.device_profiles import DEVICE_PROFILES
+from elro.k2.hub import K2_TYPES, K2Hub, device_data
 from elro.k2.models import UpdateSource
 from elro.k2.parser import parse_status_record
 from elro.utils import get_device_states
@@ -67,6 +75,74 @@ async def test_k2_actions_come_from_the_device_profile():
         await hub.test_alarm(9)
     with pytest.raises(UnsupportedError):
         await hub.set_name(1, "Kitchen")
+
+
+async def k2_hub_with(*records):
+    """Return a connected K2 with these devices, and the list of sent commands."""
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    sent = []
+    hub.gateway.connect = AsyncMock()
+    hub.gateway._activated = True
+    await hub.connect()
+    hub.gateway._send = lambda message: sent.append(json.loads(message)["msg"])
+    devices = [parse_status_record(record) for record in records]
+    hub.gateway._devices = {device.sub_id: device for device in devices}
+    return hub, sent
+
+
+@pytest.mark.parametrize("code", ["0200", "1200", "0214", "0218"])
+async def test_k2_set_socket(code):
+    hub, sent = await k2_hub_with(f"03{code}40FF0100")
+    await hub.set_socket(3, True)
+    await hub.set_socket(3, False)
+    assert [(m["CMD_CODE"], m["rev_str1"], m["rev_str2"]) for m in sent] == [
+        (1, "0003", "01010000"),
+        (1, "0003", "01000000"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "code",
+    # 0018 and 0019 are detectors, and not the socket types 18 and 19 of the app
+    ["0013", "0018", "0019", "0101", "0201", "0215", "0216", "020E", "0FFF"],
+)
+async def test_k2_set_socket_refuses_another_device(code):
+    hub, sent = await k2_hub_with(f"03{code}4064AAFF")
+    for device_id in (3, 9):
+        with pytest.raises(UnsupportedError, match=f"{device_id} is not a socket"):
+            await hub.set_socket(device_id, True)
+    assert not sent
+
+
+def test_k2_detectors_are_not_sockets():
+    sockets = {
+        code
+        for code, profile in DEVICE_PROFILES.items()
+        if (K2_TYPES.get(code) or device_type_name(code)) == SOCKET
+        and (profile.capabilities or profile.test_action)
+    }
+    assert not sockets
+
+
+@pytest.mark.parametrize(
+    ("status", "value"),
+    [("FF0101", DEVICE_VALUE_ON), ("FF0100", DEVICE_VALUE_OFF), ("64AAFF", "0xff")],
+)
+def test_k2_socket_reports_its_value_like_a_k1(status, value):
+    k1 = get_device_states(
+        [{"device_ID": 3, "device_name": "1200", "device_status": f"04{status}"}]
+    )[3]
+    polled = device_data(parse_status_record(f"03021440{status}"))
+    hub = K2Hub("192.0.2.1", "ST_1234567890")
+    pushed = []
+    hub.add_listener(lambda device_id, data: pushed.append((device_id, data)))
+    hub.gateway._on_push_update(
+        {"msg": {"CMD_CODE": 19, "data_str1": "0003021400", "data_str2": f"04{status}"}}
+    )
+    assert pushed == [(3, polled)]
+    for key in ("device_type", "device_state", "device_value"):
+        assert polled[key] == k1[key]
+    assert polled["device_value"] == value
 
 
 K2_RECORD = "0100134064AAFF"

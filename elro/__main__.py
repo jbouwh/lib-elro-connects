@@ -27,7 +27,7 @@ import traceback
 from typing import Any
 
 from elro import __version__
-from elro.device import SOCKET
+from elro.device import ATTR_DEVICE_STATE, ATTR_DEVICE_VALUE, SOCKET, STATES_OFFLINE
 from elro.hub import DeviceData, ElroHub, HubError, UnsupportedError, complete_code
 from elro.k1 import api as k1_api
 from elro.k1.hub import K1Hub
@@ -42,6 +42,8 @@ HIDDEN = "***"
 # A K1 stores a name in 15 bytes
 MAX_NAME_LENGTH = 15
 SILENCE_ATTEMPTS = 3
+# How many times to read the state of a socket back
+SOCKET_ATTEMPTS = 3
 
 # Not only ST_, a K1 also sends ST_answer_OK
 _CONNECTOR_ID = re.compile(r"ST_[0-9A-Fa-f]{6,}")
@@ -390,14 +392,36 @@ class HubTester:
         await self.follow(count=1)
         return 0 if silenced else 1
 
-    async def command_socket(self) -> None:
-        """Switch a socket."""
+    async def command_socket(self) -> int:
+        """Switch a socket, and read its state back."""
+        device_id, state = self.args.device_id, self.args.state
         await self.show_devices()
         if self._device()["device_type"] != SOCKET:
-            raise ToolError(f"Device {self.args.device_id} is not a socket")
-        self.out(f"Switching socket {self.args.device_id} {self.args.state}")
-        await self.hub.set_socket(self.args.device_id, self.args.state == "on")
-        await self.follow(count=1)
+            raise ToolError(f"Device {device_id} is not a socket")
+        if self._has_value(state):
+            self.out(
+                f"Socket {device_id} is already {state}, so this does not show if"
+                " switching works"
+            )
+        self.out(f"Switching socket {device_id} {state}")
+        await self.hub.set_socket(device_id, state == "on")
+        for _ in range(SOCKET_ATTEMPTS):
+            # A poll that fails would leave the state from before the command
+            self.devices = {}
+            await self.follow(count=1)
+            if self._has_value(state):
+                self.out(f"The hub reports that socket {device_id} is {state}")
+                return 0
+        self.out(f"WARNING: the hub did not report that socket {device_id} is {state}")
+        return 1
+
+    def _has_value(self, value: str) -> bool:
+        """Return if the device of the command is online and has this value."""
+        device = self.devices.get(self.args.device_id, {})
+        return (
+            device.get(ATTR_DEVICE_VALUE) == value
+            and device.get(ATTR_DEVICE_STATE) not in STATES_OFFLINE
+        )
 
     async def command_send(self) -> None:
         """Send a code to a device, also to one that the library does not know."""
@@ -671,13 +695,13 @@ def create_parser() -> argparse.ArgumentParser:
             help="1 to 8 hex digits, zeros are added to it. For example 0101 switches"
             " a socket of a K1 on, and 0100 off",
         )
+        socket = commands.add_parser(
+            "socket",
+            parents=[device, hub_options, polling],
+            help="switch a socket",
+        )
+        socket.add_argument("state", choices=("on", "off"))
         if model == "k1":
-            socket = commands.add_parser(
-                "socket",
-                parents=[device, hub_options, polling],
-                help="switch a socket",
-            )
-            socket.add_argument("state", choices=("on", "off"))
             rename = commands.add_parser(
                 "rename",
                 parents=[device, hub_options, polling],
