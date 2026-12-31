@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 
 from elro.device import (
@@ -88,9 +89,18 @@ class K2Hub(ElroHub):
         self.gateway = K2Gateway(host, hub_id)
         # Devices of the last update with a type that get_devices leaves out
         self.unsupported_devices: dict[int, SubDevice] = {}
+        # From a successful connect until disconnect
+        self._in_use = False
+        self._connected = False
+        self._reconnect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Connect to the hub."""
+        await self._connect()
+        self._in_use = True
+
+    async def _connect(self) -> None:
+        self._connected = False
         try:
             await self.gateway.connect()
         except OSError as err:
@@ -98,14 +108,30 @@ class K2Hub(ElroHub):
         if not self.gateway.activated:
             await self.gateway.disconnect()
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
+        self._connected = True
 
     async def disconnect(self) -> None:
         """Disconnect from the hub."""
+        self._in_use = False
         await self.gateway.disconnect()
 
+    async def _restore_connection(self) -> None:
+        """Connect again if the socket was lost, that drops messages silently."""
+        async with self._reconnect_lock:
+            if not self._in_use:
+                raise HubConnectionError("Not connected to the hub")
+            if self._connected and not self.gateway.connection_lost:
+                return
+            await self._connect()
+            if not self._in_use:
+                # Disconnected in the meantime
+                await self.gateway.disconnect()
+                raise HubConnectionError("Not connected to the hub")
+
     async def get_devices(self) -> dict[int, DeviceData]:
-        # The activation also keeps the session alive
         """Return the devices by device id."""
+        await self._restore_connection()
+        # The activation also keeps the session alive
         if not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
         devices: dict[int, DeviceData] = {}
@@ -120,11 +146,11 @@ class K2Hub(ElroHub):
 
     async def test_alarm(self, device_id: int) -> None:
         """Start a test of the alarm of a device."""
-        self._action(device_id, "test_action")
+        await self._action(device_id, "test_action")
 
     async def silence_alarm(self, device_id: int) -> None:
         """Silence the alarm of a device."""
-        self._action(device_id, "mute_action")
+        await self._action(device_id, "mute_action")
 
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
@@ -139,9 +165,10 @@ class K2Hub(ElroHub):
         self.gateway.add_update_callback(_update)
         return lambda: self.gateway.remove_update_callback(_update)
 
-    def _action(self, device_id: int, attribute: str) -> None:
+    async def _action(self, device_id: int, attribute: str) -> None:
         device = self.gateway.devices.get(device_id)
         action = getattr(device.profile, attribute) if device else None
         if action is None:
             raise UnsupportedError(f"Device {device_id} does not support this")
+        await self._restore_connection()
         self.gateway.send_device_action(device_id, action)

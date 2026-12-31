@@ -504,6 +504,7 @@ def k2_gateway():
     }
 
     async def connect(self):
+        self._transport = Mock(is_open=True)
         self._activated = True
 
     async def sync_devices(self):
@@ -563,6 +564,31 @@ def test_k2_test_alarm(k2_gateway):
         (1, "17000000"),
         (1, "50000000"),
     ]
+
+
+def test_k2_alarm_is_silenced_after_the_socket_was_lost(k2_gateway):
+    connections = []
+    connect = K2Gateway.connect
+
+    async def track_connect(self):
+        await connect(self)
+        connections.append(self)
+
+    def lose_socket(*args):
+        if len(k2_gateway.call_args_list) == 1:
+            connections[0]._transport.is_open = False
+
+    k2_gateway.side_effect = lose_socket
+    with patch.object(K2Gateway, "connect", track_connect):
+        assert (
+            tool.main(["k2", "test", "1", *K2_ARGS, *FAST, "--duration", "0.01"]) == 0
+        )
+    assert [call.args for call in k2_gateway.call_args_list] == [
+        (1, "17000000"),
+        (1, "50000000"),
+    ]
+    # Connected again before the alarm was silenced
+    assert len(connections) == 2
 
 
 def test_k2_push(k2_gateway, capsys):

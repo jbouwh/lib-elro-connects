@@ -1,0 +1,142 @@
+"""Tests for a K2 hub that lost its socket, on local UDP ports."""
+
+import asyncio
+import json
+
+import pytest
+import pytest_asyncio
+
+from elro.hub import HubConnectionError
+from elro.k2 import gateway as gateway_mod, transport as transport_mod
+from elro.k2.hub import K2Hub
+from elro.k2.protocol import decrypt_message, encrypt_message
+
+HUB_ID = "ST_1234567890"
+SILENCE = "50000000"
+
+
+class FakeK2(asyncio.DatagramProtocol):
+    """A K2 with one smoke alarm."""
+
+    def __init__(self):
+        self.silent = False
+        self.actions = asyncio.Queue()
+        self.pings = 0
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        request = decrypt_message(data)[1]
+        if request is None or self.silent:
+            return
+        if request["action"] == "IOT_KEY?":
+            self.pings += 1
+            self.reply(addr, "NODE_ACK", CMD_CODE=0)
+            return
+        message = request["msg"]
+        if message["CMD_CODE"] == 1:
+            self.actions.put_nowait(message["rev_str2"])
+        elif message["CMD_CODE"] == 54:
+            self.reply(addr, CMD_CODE=55, data_str1="0100134064AAFF", data_str2="")
+        elif message["CMD_CODE"] == 24:
+            self.reply(addr, CMD_CODE=17, data_str1="", data_str2="NAME_OVER")
+
+    def reply(self, addr, action="NODE_SEND", **message):
+        reply = {"action": action, "devID": HUB_ID, "msg": message}
+        self.transport.sendto(encrypt_message(json.dumps(reply)), addr)
+
+
+@pytest_asyncio.fixture
+async def k2(monkeypatch):
+    """Run a K2, and let the library use free ports."""
+    loop = asyncio.get_running_loop()
+    transport, k2 = await loop.create_datagram_endpoint(
+        FakeK2, local_addr=("127.0.0.1", 0)
+    )
+    monkeypatch.setattr(
+        gateway_mod, "UDP_PORT", transport.get_extra_info("sockname")[1]
+    )
+    monkeypatch.setattr(transport_mod, "UDP_PORT", 0)
+    monkeypatch.setattr(gateway_mod, "_ACTIVATION_TIMEOUT", 0.2)
+    monkeypatch.setattr(gateway_mod, "_SYNC_RETRY_AFTER", 0.05)
+    monkeypatch.setattr(gateway_mod, "_SYNC_COLLECT_SECONDS", 0.1)
+    yield k2
+    transport.close()
+
+
+@pytest_asyncio.fixture
+async def hub(k2):
+    """Connect to the K2 and get its devices."""
+    hub = K2Hub("127.0.0.1", HUB_ID)
+    await hub.connect()
+    assert list(await hub.get_devices()) == [1]
+    yield hub
+    await hub.disconnect()
+    assert not transport_mod.shared_socket_is_open()
+
+
+async def lose_socket():
+    """Close the socket without a request of the library."""
+    transport_mod._shared_socket()._transport.abort()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not transport_mod.shared_socket_is_open()
+
+
+async def test_silence_after_the_socket_was_lost(k2, hub):
+    await lose_socket()
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
+async def test_devices_and_pushes_after_the_socket_was_lost(k2, hub):
+    updates = asyncio.Queue()
+    hub.add_listener(lambda device_id, data: updates.put_nowait(data["device_state"]))
+    await lose_socket()
+    assert list(await hub.get_devices()) == [1]
+    # The hub reports an alarm to the new socket
+    port = transport_mod._shared_socket()._transport.get_extra_info("sockname")[1]
+    k2.reply(
+        ("127.0.0.1", port), CMD_CODE=19, data_str1="00010013", data_str2="04645500"
+    )
+    assert await asyncio.wait_for(updates.get(), 2) == "ALARM"
+
+
+async def test_concurrent_commands_connect_once(k2, hub):
+    await lose_socket()
+    pings = k2.pings
+    await asyncio.gather(*(hub.silence_alarm(1) for _ in range(3)))
+    for _ in range(3):
+        assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+    assert k2.pings == pings + 1
+
+
+async def test_failed_reconnect_is_an_error_and_is_tried_again(k2, hub):
+    await lose_socket()
+    k2.silent = True
+    with pytest.raises(HubConnectionError):
+        await hub.silence_alarm(1)
+    k2.silent = False
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
+async def test_command_after_disconnect_does_not_connect(k2, hub):
+    await hub.disconnect()
+    with pytest.raises(HubConnectionError, match="Not connected"):
+        await hub.silence_alarm(1)
+    assert not transport_mod.shared_socket_is_open()
+
+
+async def test_disconnect_while_connecting_again(k2, hub):
+    await lose_socket()
+    k2.silent = True
+    command = asyncio.ensure_future(hub.silence_alarm(1))
+    await asyncio.sleep(0.05)
+    assert transport_mod.shared_socket_is_open()
+    await hub.disconnect()
+    k2.silent = False
+    with pytest.raises(HubConnectionError):
+        await command
+    assert not transport_mod.shared_socket_is_open()

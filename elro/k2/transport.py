@@ -294,6 +294,11 @@ class K2Transport:
         self._device_name = device_name
         self._closed = False
 
+    @property
+    def is_open(self) -> bool:
+        """Return if packets can be sent, the OS can also close the socket."""
+        return not self._closed and self._shared.is_open
+
     def sendto(self, payload: bytes, addr: tuple[str, int]) -> None:
         """Send a packet over the shared socket."""
         self._shared.sendto(payload, addr)

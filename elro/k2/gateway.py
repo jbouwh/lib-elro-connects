@@ -254,6 +254,11 @@ class K2Gateway:
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    @property
+    def connection_lost(self) -> bool:
+        """Return if the socket was closed without a call to disconnect."""
+        return self._transport is not None and not self._transport.is_open
+
     async def connect(self) -> None:
         """Attach to the shared UDP socket and send the activation ping.
 
@@ -262,6 +267,8 @@ class K2Gateway:
         hub's devID and takes a reference, so port 1025 is bound exactly once no
         matter how many hubs are configured.
         """
+        if self.connection_lost:
+            await self.disconnect()
         if self._transport is not None:
             _LOGGER.debug("Gateway %s is already connected", self._device_name)
             return
