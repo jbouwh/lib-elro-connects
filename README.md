@@ -137,16 +137,22 @@ asyncio.run(main())
 | `test_alarm(device_id)` | K1, K2 | Sound the alarm of a device |
 | `silence_alarm(device_id)` | K1, K2 | Silence the alarm of a device |
 | `set_socket(device_id, on)` | K1 | Switch a socket |
-| `set_name(device_id, name)` | K1 | Change the name of a device, up to 15 characters |
+| `set_name(device_id, name)` | K1 | Change the name of a device, see the limits below |
 | `add_listener(listener)` | K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
 
 - `supports_push` is true if the hub reports changes. Keep calling
   `get_devices()` as well, this also keeps the session with a K2 alive.
-- Call `get_devices()` before `test_alarm()`, the command depends on the type of
-  the device.
+- Call `get_devices()` before `test_alarm()`, and on a K2 also before
+  `silence_alarm()`. The command depends on the type of the device, and an unknown
+  device raises `UnsupportedError`.
 - The methods raise `HubConnectionError` if the hub cannot be reached, and
   `UnsupportedError` if the hub or device does not support the action. Both are a
   `HubError`.
+- On a K2, `test_alarm()` and `silence_alarm()` only send the command. The hub does
+  not confirm it, so there is no error if the command does not arrive.
+- A name on a K1 has at most 15 bytes in the GBK encoding, in which characters like
+  `é` take 2 bytes. It cannot have a `$`, start with `@`, or have characters above
+  U+00FF, such as Chinese ones. `set_name()` does not check this.
 - `K1Hub` has an optional `api_key`, for a hub that reports a wrong or no key.
 
 The shared code is in `elro/device.py`, `elro/utils.py` and `elro/hub.py`, the
