@@ -200,11 +200,8 @@ asyncio.run(main())
 - A K1 only reported the alarm of the device where it started, not of the linked
   alarms that sounded after it. This was seen once, with the test button of a fire
   alarm.
-- An alarm can still be reported after it ended. This was seen once, with a water
-  alarm on a K1. It was silent as soon as it was out of the water, but 28 minutes later
-  the K1 still reported the alarm, also after it was silenced. The Elro Connects app
-  showed it as well. What a K1 sends for another real alarm, like a fire, is not known
-  yet.
+- A water alarm can stay in alarm after it is dry and silent. It can be needed to take
+  its battery out for a moment.
 - Call `get_devices()` before `test_alarm()`, and on a K2 also before
   `silence_alarm()`. The command depends on the type of the device, and an unknown
   device raises `UnsupportedError`.
