@@ -546,9 +546,10 @@ async def test_failure_closes_socket(start_hub, auth_response):
         ),
         pytest.param(
             GET_DEVICE_NAMES,
-            b'{"params": {"data": {"cmdId": 17, "answer_content": "0001xx"}}}',
+            b'{"params": {"data": {"cmdId": 17, "answer_content": "0001%b"}}}'
+            % (b"40" * 15 + b"xx"),
             ValueError,
-            id="invalid device name",
+            id="invalid hex in device name",
         ),
     ],
 )
