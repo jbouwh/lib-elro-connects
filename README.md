@@ -58,8 +58,12 @@ A K2 is searched for on the network. If it is not found, use `--host` and
 python -m elro k2 devices
 ```
 
-A K2 needs UDP port 1025. Stop other programs that use it first, for example by
-disabling the integration in Home Assistant.
+Disable the integration in Home Assistant while you use the tool:
+
+- A K1 can miss requests or send incomplete answers if two programs use it at the
+  same time.
+- For a K2, the tool needs UDP port 1025 of your own computer. Also stop other
+  programs on it that use this port.
 
 | Command | Hub | Description |
 | -- | -- | -- |
@@ -98,7 +102,10 @@ A K1 reports its API key itself. If that key is missing or wrong, add
 
 `send` sends a code of 1 to 8 hex digits, zeros are added to it. The device does not
 have to be known, so you can use this to find out how a new device works. **A code
-can sound an alarm**, which is not silenced after it: use `silence` for that.
+can sound an alarm**, which the tool does not silence: use `silence` for that. The
+test alarm of a fire alarm on a K1 was seen to stop by itself after it had sounded 3
+times. Do not count on this: other types of devices can be different, and it is not
+known for a K2.
 
 On a K2, `silence` only works for a type of device that the library knows. For
 another one you can try `send DEVICE_ID 50`, which silences most alarms, but this
@@ -189,6 +196,9 @@ asyncio.run(main())
 - The methods raise `HubConnectionError` if the hub cannot be reached, and
   `UnsupportedError` if the hub or device does not support the action. Both are a
   `HubError`.
+- `send_code()` raises a `ValueError`, which is not a `HubError`, if the code does
+  not have 1 to 8 hex digits. On a K2 it also does so for a device ID outside 0 to
+  65535.
 - On a K2, `test_alarm()`, `silence_alarm()` and `send_code()` only send the
   command. The hub does not confirm it, so there is no error if the command does
   not arrive.
