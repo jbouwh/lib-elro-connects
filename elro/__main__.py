@@ -43,17 +43,20 @@ SILENCE_ATTEMPTS = 3
 
 # Not only ST_, a K1 also sends ST_answer_OK
 _CONNECTOR_ID = re.compile(r"ST_[0-9A-Fa-f]{6,}")
+# A text up to its closing quote, or to the end if a frame is not complete. A quote
+# after a backslash is a part of the text. This does not backtrack, as an alarm can
+# be sounding.
+_QUOTED = r"""(["'])((?:\\+[^\\]|(?!\2)[^\\])*+)\\*(\2|$)"""
 # The connector ID in a frame of a K2, which can have another form
-_K2_CONNECTOR_ID = re.compile(r"""["']devID["']\s*:\s*(["'])((?:\\.|(?!\1).)+)\1""")
+_K2_CONNECTOR_ID = re.compile(r"""(["']devID["']\s*:\s*)""" + _QUOTED)
 # The reply of a K1 on a connect, which can have \n in front as text, and the key
 # in each command
 _K1_KEYS = re.compile(r"(KEY|BIND):[^\s\\]+")
 _K1_COMMAND_KEY = re.compile(r"""(["']ctrlKey["']\s*:\s*["'])[^"']*""")
-# The gateway info of a K2 holds the Wi-Fi name
-_K2_INFO = re.compile(r"""["']CMD_CODE["']\s*:\s*13\b""")
-_K2_WIFI_NAME = re.compile(
-    r"""(["'](?:data|rev)_str1["']\s*:\s*)(["'])(?:\\.|(?!\2).)*\2"""
-)
+# The gateway info of a K2, command 13, holds the Wi-Fi name. Without a complete
+# number it can be that command.
+_K2_OTHER_COMMAND = re.compile(r"""["']CMD_CODE["']\s*:\s*(?!13\b)\d+\s*[,}]""")
+_K2_WIFI_NAME = re.compile(r"""(["'](?:data|rev)_str1["']\s*:\s*)""" + _QUOTED)
 
 # Not shown for a device, or shown separately
 _HIDDEN_ATTRIBUTES = (
@@ -89,19 +92,26 @@ class Output:
         """Return the text without secrets."""
         if self.show_secrets:
             return text
-        for match in _K2_CONNECTOR_ID.finditer(text):
-            # Also hide it in the lines that follow. NULL is a search for any hub
-            if match[2] != "NULL":
-                self.hide_connector_id(match[2])
+        text = _K2_CONNECTOR_ID.sub(self._mask_connector_id, text)
         # The longest first, a secret can be a part of another one
         for secret in sorted(self._secrets, key=len, reverse=True):
             text = text.replace(secret, HIDDEN)
         text = _CONNECTOR_ID.sub(f"ST_{HIDDEN}", text)
         text = _K1_KEYS.sub(rf"\1:{HIDDEN}", text)
         text = _K1_COMMAND_KEY.sub(rf"\1{HIDDEN}", text)
-        if _K2_INFO.search(text):
+        if not _K2_OTHER_COMMAND.search(text):
             text = _K2_WIFI_NAME.sub(rf"\1\2{HIDDEN}\2", text)
         return text
+
+    def _mask_connector_id(self, match: re.Match[str]) -> str:
+        if match[3] == "NULL":
+            # A search for any hub
+            return match[0]
+        if match[4]:
+            # Hide it here, and in the lines that follow
+            self.hide_connector_id(match[3])
+            return match[0]
+        return f"{match[1]}{match[2]}{HIDDEN}"
 
     def __call__(self, text: str) -> None:
         """Print the text, does not raise as an alarm can be sounding."""
@@ -120,9 +130,12 @@ class Output:
         except (OSError, ValueError):
             # E.g. the output was sent to a program that stopped
             self.closed = True
-            with contextlib.suppress(OSError, ValueError):
+            with (
+                contextlib.suppress(OSError, ValueError),
+                open(os.devnull, "w", encoding="utf-8") as devnull,
+            ):
                 # Python flushes the output again when it stops
-                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                os.dup2(devnull.fileno(), sys.stdout.fileno())
 
     def check(self) -> None:
         """Raise an error if nobody can see the output anymore."""

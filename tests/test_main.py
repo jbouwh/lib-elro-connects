@@ -132,6 +132,22 @@ def test_every_line_has_a_timestamp(capsys):
         ('{"devID":"K2_AB1234"} K2_AB1234', '{"devID":"***"} ***'),
         ("{'devID': 'K2_AB1234'}", "{'devID': '***'}"),
         ('{"devID": "NULL"} NULL', '{"devID": "NULL"} NULL'),
+        # Not complete, like a frame that cannot be decoded
+        ('{"devID":"K2_AB K', '{"devID":"***'),
+        (
+            '{"msg":{"CMD_CODE":13,"data_str1":"My wi',
+            '{"msg":{"CMD_CODE":13,"data_str1":"***"',
+        ),
+        ('{"msg":{"data_str1":"My wifi","CMD_', '{"msg":{"data_str1":"***","CMD_'),
+        (
+            '{"msg":{"data_str1":"My wifi","CMD_CODE":1',
+            '{"msg":{"data_str1":"***","CMD_CODE":1',
+        ),
+        # The log has the text with escaped backslashes
+        (
+            r'{"msg":{"CMD_CODE":13,"data_str1":"My \\"wifi\\"","a":"b',
+            '{"msg":{"CMD_CODE":13,"data_str1":"***","a":"b',
+        ),
         (
             '{"msg":{"CMD_CODE":130,"data_str1":"0001"}}',
             '{"msg":{"CMD_CODE":130,"data_str1":"0001"}}',
@@ -141,6 +157,17 @@ def test_every_line_has_a_timestamp(capsys):
 def test_mask(text, masked):
     assert tool.Output().mask(text) == masked
     assert tool.Output(show_secrets=True).mask(text) == text
+
+
+@pytest.mark.parametrize("key", ["devID", "data_str1"])
+@pytest.mark.parametrize("end", ["", '"', "x", '"}'])
+def test_mask_is_fast(key, end):
+    """The alarm cannot be silenced while this runs."""
+    out = tool.Output()
+    started = time.monotonic()
+    out.mask(f'{{"{key}":"' + "\\" * 60000 + end)
+    out.mask(f'{{"{key}":"' + "\\a" * 30000 + end)
+    assert time.monotonic() - started < 2
 
 
 def test_mask_known_values():
@@ -238,7 +265,7 @@ def test_invalid_duration(duration):
         tool.main([*TEST, f"--duration={duration}"])
 
 
-def test_closed_output_does_not_keep_the_alarm_on(fake_hub, monkeypatch):
+def test_closed_output_does_not_keep_the_alarm_on(fake_hub, monkeypatch, capsys):
     """The output can be sent to a program that stops."""
 
     def closed(*_, **__):
@@ -250,7 +277,7 @@ def test_closed_output_does_not_keep_the_alarm_on(fake_hub, monkeypatch):
     assert fake_hub.actions == TESTED
 
 
-def test_closed_output_does_not_start_an_alarm(fake_hub, monkeypatch):
+def test_closed_output_does_not_start_an_alarm(fake_hub, monkeypatch, capsys):
     monkeypatch.setattr("builtins.print", Mock(side_effect=BrokenPipeError))
     assert tool.main(TEST) == 1
     assert fake_hub.actions == ["connect", "disconnect"]

@@ -326,14 +326,18 @@ class K2Gateway:
         # the first arming is visible at INFO without the per-minute re-pings
         # spamming the log.
         was_activated = self._activated
-        framing = self._plaintext
+        ping = build_activation(self._device_name)
 
         for attempt in range(1, _ACTIVATION_ATTEMPTS + 1):
             self._activation_ack = loop.create_future()
             started = loop.time()
-            # Every other attempt tries the other framing
-            self._plaintext = framing if attempt % 2 else not framing
-            self._send(build_activation(self._device_name))
+            # Every other attempt tries the other framing.  Only the ACK changes
+            # it for other commands: one that is sent meanwhile, or after this is
+            # cancelled, still has to be readable for the hub.
+            if attempt % 2:
+                self._send(ping)
+            else:
+                self._send_framed(ping, not self._plaintext)
             _LOGGER.debug(
                 "Sent activation ping to %s (attempt %d/%d)",
                 self._ip,
@@ -396,7 +400,6 @@ class K2Gateway:
             UDP_PORT,
         )
         self._activated = False
-        self._plaintext = framing
         return False
 
     async def sync_devices(self) -> dict[int, SubDevice]:
@@ -1458,13 +1461,14 @@ class K2Gateway:
     # ── helpers ───────────────────────────────────────────────────────────────
 
     def _send(self, message: str) -> None:
+        self._send_framed(message, self._plaintext)
+
+    def _send_framed(self, message: str, plaintext: bool) -> None:
         if self._transport is None:
             _LOGGER.warning("Attempted to send before connect(); message dropped")
             return
         _LOGGER.debug("Sending to %s: %s", self._ip, message)
-        self._transport.sendto(
-            encode_message(message, self._plaintext), (self._ip, UDP_PORT)
-        )
+        self._transport.sendto(encode_message(message, plaintext), (self._ip, UDP_PORT))
 
     def _next_msg_id(self) -> int:
         self._msg_id = (self._msg_id + 1) % 1_000_000
