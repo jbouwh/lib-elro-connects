@@ -5,7 +5,8 @@ from __future__ import annotations
 import collections
 import json
 import logging
-from typing import Any
+import re
+from typing import Any, NamedTuple
 
 from elro.device import (
     ATTR_DEVICE_STATE,
@@ -289,11 +290,11 @@ def set_device_name(argv: dict) -> None:
 def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
     """Decode an 8 character status, which K1 and K2 hubs share.
 
-    The status is SSBBXXVV: signal, battery, device state and device value.
+    The status is SSBBXXVV: signal, battery, device state and device value. An
+    alarm message can have a status without the value, which is left out then.
     A temperature sensor holds its temperature and humidity in XXVV.
     """
     device_state = status[4:6].upper()
-    device_value = int(status[6:8], 16)
     if device_state == "AA" and device_type != DeviceType.DOOR_WINDOW_SENSOR.name:
         state = STATE_NORMAL
     else:
@@ -304,13 +305,73 @@ def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
         "signal": int(status[0:2], 16),
         "battery": int(status[2:4], 16),
         "device_state": state,
-        # return hex device value if it is not known
-        "device_value": DEVICE_VALUE.get(device_value, hex(device_value)),
-        "device_value_data": device_value,
     }
+    if len(status) != 6:
+        device_value = int(status[6:8], 16)
+        # return hex device value if it is not known
+        data["device_value"] = DEVICE_VALUE.get(device_value, hex(device_value))
+        data["device_value_data"] = device_value
     if device_type == DeviceType.TEMPERATURE_SENSOR.name:
         data.update(_temperature_sensor_state(status))
     return data
+
+
+# Whole bytes, a missing character would shift the fields
+_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+
+
+class StatusReport(NamedTuple):
+    """The status in an alarm message, with the type code of the device."""
+
+    device_id: int
+    type_code: str
+    status: str
+
+
+def parse_alarm_report(message: Any) -> StatusReport | None:
+    """Parse the hex message that a K1 or K2 hub sends for an alarm.
+
+    Layout, confirmed with the test button of a fire alarm and a real water alarm on
+    a K1, and the test button of a smoke alarm on a GS198A-C hub (K2):
+      [0:4]    the number of bytes after it: "000B" or "000A" (K1), "000C" (K2)
+      [4:6]    event type: "AC" = scene, "BC" = reminder, else an event
+               ("AD" on the K1, "A1" on the K2)
+      [6:10]   device ID, 0 for an event of the hub itself
+      [10:14]  type code of the device
+      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed),
+               [14:20] in a message with "000A", which has no device value
+      the rest the CRC of the bytes before it (K1), or unknown (K2)
+
+    Returns None for an event that is not about a device, and raises ValueError
+    if the message cannot be decoded.
+    """
+    if not isinstance(message, str) or not _HEX_BYTES.fullmatch(message):
+        raise ValueError("not a string of hex bytes")
+    if len(message) < 6:
+        raise ValueError("too short")
+    if message[4:6].upper() in {"AC", "BC"}:
+        return None
+    if len(message) < 10:
+        raise ValueError("too short")
+    if (device_id := int(message[6:10], 16)) == 0:
+        return None
+
+    type_code = message[10:14]
+    end = 24 if type_code.endswith("401") else 22
+    if message[:4].upper() == "000A":
+        end = 20
+    if len(message) < end:
+        raise ValueError("too short")
+    if type_code.upper() == "FFFF":
+        raise ValueError("no device type")
+    return StatusReport(device_id, type_code, message[14:end])
+
+
+def hide_hub_id(message: Any, hub_id: str) -> str:
+    """Return a message for the log, that people share, without the ID of the hub."""
+    # Also hide it without its prefix
+    pattern = re.escape(hub_id.removeprefix("ST_"))
+    return re.sub(pattern, "***", repr(message), flags=re.IGNORECASE)
 
 
 def _temperature_sensor_state(device_status: str) -> dict[str, Any]:

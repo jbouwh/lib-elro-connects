@@ -48,7 +48,6 @@ import contextlib
 import dataclasses
 import itertools
 import logging
-import re
 import time
 from typing import Any
 
@@ -75,6 +74,7 @@ from elro.k2.protocol import (
     timezone_offset_code,
 )
 from elro.k2.transport import K2Transport, open_sniffer, open_transport
+from elro.utils import hide_hub_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1079,12 +1079,10 @@ class K2Gateway:
         try:
             device = parse_alarm_message(message)
         except ValueError as err:
-            # It can be an alarm, so make sure it does not go unnoticed.  People
-            # share this line, so leave out the ID, also without its prefix.
-            hub_id = re.escape(self._device_name.removeprefix("ST_"))
+            # It can be an alarm, so make sure it does not go unnoticed
             _LOGGER.warning(
                 "Cannot decode alarm message, please report it: %s (%s)",
-                re.sub(hub_id, "***", repr(message), flags=re.IGNORECASE),
+                hide_hub_id(message, self._device_name),
                 err,
             )
             return

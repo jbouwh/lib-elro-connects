@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import re
 from typing import Any, NamedTuple
 
 from elro.k2.device_profiles import get_profile
@@ -47,14 +46,11 @@ from elro.k2.models import (
     SubDevice,
     ThermostatMode,
 )
-from elro.utils import decode_name
+from elro.utils import decode_name, parse_alarm_report
 
 _LOGGER = logging.getLogger(__name__)
 
 _SIGNAL_TABLE: dict[str, int] = {"00": 1, "01": 1, "02": 2, "03": 3, "04": 4}
-
-# Whole bytes, a missing character would shift the fields
-_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
 
 # Type codes that should never be deleted even when trailing status is 0000
 _NO_DELETE_TYPES = {"0025"}
@@ -238,35 +234,11 @@ def _device_from_status(sub_id: int, raw_type: str, status: str) -> SubDevice:
 def parse_alarm_message(message: Any) -> SubDevice | None:
     """Parse the ``alarmMessage`` of an event frame into a SubDevice.
 
-    Layout, confirmed with a GS198A-C hub and the test button of a smoke alarm:
-      [0:4]    "000C" in all frames seen, probably the number of bytes after it
-      [4:6]    event type: "AC" = scene, "BC" = reminder, else an event ("A1")
-      [6:10]   sub_id, 0 for an event of the gateway itself
-      [10:14]  raw device type
-      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed)
-      last 6   unknown, probably a checksum
-
-    Returns None for an event that is not about a sub-device, and raises
-    ValueError if the message cannot be decoded.
+    See ``elro.utils.parse_alarm_report``, the K1 uses the same layout.
     """
-    if not isinstance(message, str) or not _HEX_BYTES.fullmatch(message):
-        raise ValueError("not a string of hex bytes")
-    if len(message) < 6:
-        raise ValueError("too short")
-    if message[4:6].upper() in {"AC", "BC"}:
+    if (report := parse_alarm_report(message)) is None:
         return None
-    if len(message) < 10:
-        raise ValueError("too short")
-    if (sub_id := int(message[6:10], 16)) == 0:
-        return None
-
-    raw_type = message[10:14]
-    end = 24 if raw_type.endswith("401") else 22
-    if len(message) < end:
-        raise ValueError("too short")
-    if raw_type.upper() == "FFFF":
-        raise ValueError("no device type")
-    return _device_from_status(sub_id, raw_type, message[14:end])
+    return _device_from_status(*report)
 
 
 def parse_push_update(obj: dict[str, Any]) -> SubDevice | None:
