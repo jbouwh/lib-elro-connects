@@ -48,6 +48,7 @@ import contextlib
 import dataclasses
 import itertools
 import logging
+import re
 import time
 from typing import Any
 
@@ -989,7 +990,8 @@ class K2Gateway:
         alarm_messages = [
             container["alarmMessage"]
             for container in (msg, obj)
-            if isinstance(container, dict) and container.get("alarmMessage")
+            if isinstance(container, dict)
+            and container.get("alarmMessage") not in (None, "")
         ]
         for message in alarm_messages:
             self._on_alarm_message(message)
@@ -1063,9 +1065,13 @@ class K2Gateway:
         try:
             device = parse_alarm_message(message)
         except ValueError as err:
-            # It can be an alarm, so make sure it does not go unnoticed
+            # It can be an alarm, so make sure it does not go unnoticed.  People
+            # share this line, so leave out the ID, also without its prefix.
+            hub_id = re.escape(self._device_name.removeprefix("ST_"))
             _LOGGER.warning(
-                "Cannot decode alarm message, please report it: %r (%s)", message, err
+                "Cannot decode alarm message, please report it: %s (%s)",
+                re.sub(hub_id, "***", repr(message), flags=re.IGNORECASE),
+                err,
             )
             return
         if device is None:

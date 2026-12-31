@@ -562,7 +562,7 @@ alarms (type `013`). The frame has no `CMD_CODE`, and is acknowledged with code 
 
 | Slice | Value | Meaning |
 | --- | --- | --- |
-| `[0:4]` | `000C` | Unknown, the same in all frames seen. |
+| `[0:4]` | `000C` | The same in all frames seen. Probably the number of bytes that follow, 12. |
 | `[4:6]` | `A1` | Event type. |
 | `[6:10]` | `0006` | Sub-device 6. |
 | `[10:14]` | `0013` | Device type. |

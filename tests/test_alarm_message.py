@@ -11,7 +11,12 @@ from elro.device import STATE_NORMAL, STATE_TEST_ALARM, STATES_ON
 from elro.k2 import gateway as gateway_mod
 from elro.k2.hub import K2Hub
 from elro.k2.models import AlarmState, UpdateSource
-from elro.k2.parser import parse_alarm_message
+from elro.k2.parser import (
+    parse_alarm_message,
+    parse_push_update,
+    parse_status_record,
+    parse_sub_device_info_response,
+)
 
 HUB_ID = "ST_1234567890"
 IP = "192.0.2.1"
@@ -153,11 +158,17 @@ def test_event_without_a_device_changes_nothing(hub, updates, caplog, message):
         "000CA10006",
         "000CA100060013045317D",
         "000CA100060401045317DF",
+        # A character of the battery level is missing
+        "000CA10006001304517DF00C63A",
         "000CA10006FFFF045317DF00C63A",
         "000CA100060013045317DF00C63Z",
         "000CA1 00060013045317DF00C63A",
         "000CA100060013045317DF00C63A\n",
         123,
+        0,
+        False,
+        [],
+        {},
         ["000CA100060013045317DF00C63A"],
         {"a": 1},
     ],
@@ -175,6 +186,14 @@ def test_malformed_alarm_message_is_logged(hub, updates, caplog, message):
     assert HUB_ID not in record.getMessage()
 
 
+@pytest.mark.parametrize("hub_id", [HUB_ID, HUB_ID.lower(), HUB_ID[3:]])
+def test_malformed_alarm_message_hides_the_connector_id(hub, caplog, hub_id):
+    hub.gateway._on_message(alarm_frame({"devID": hub_id, "a": "0006"}), IP)
+    assert "Cannot decode alarm message" in caplog.text
+    assert "0006" in caplog.text
+    assert HUB_ID[3:].lower() not in caplog.text.lower()
+
+
 @pytest.mark.parametrize("message", [None, ""])
 def test_empty_alarm_message_is_no_alarm(hub, updates, caplog, message):
     frame = sync_frame(CLEAR_RECORD)
@@ -190,6 +209,29 @@ def test_alarm_without_battery_level_is_reported(hub, updates, caplog):
     assert device_id == 6
     assert data["device_state"] == STATE_TEST_ALARM
     assert "without battery level" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("raw_type", "state"),
+    [
+        pytest.param("0013", AlarmState.TEST, id="smoke_alarm"),
+        pytest.param("0018", AlarmState.TEST, id="co2_detector"),
+        # The same byte is a temperature or a setpoint
+        pytest.param("0102", AlarmState.UNKNOWN, id="temperature_sensor"),
+        pytest.param("0215", AlarmState.UNKNOWN, id="thermostat"),
+    ],
+)
+def test_only_an_alarm_can_be_tested(raw_type, state):
+    """The state byte 17 is a test alarm, but not for each type of device."""
+    status = "04571732"
+    pushed = {"data_str1": f"0001{raw_type}", "data_str2": status}
+    for device in (
+        parse_status_record(f"01{raw_type}40571732"),
+        parse_push_update({"msg": pushed}),
+        parse_sub_device_info_response({"msg": pushed}),
+        parse_alarm_message(f"000CA10001{raw_type}{status}00C63A"),
+    ):
+        assert device.alarm_state is state
 
 
 def test_repeater_has_a_longer_status():
