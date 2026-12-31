@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
-from elro.device import ALARM_FIRE, ALARM_SMOKE, ATTR_DEVICE_TYPE
-from elro.hub import DeviceData, ElroHub, UnsupportedError, complete_code
+from collections.abc import Callable
+import logging
+from typing import Any
+
+from elro.device import ALARM_FIRE, ALARM_SMOKE, ATTR_DEVICE_STATE, ATTR_DEVICE_TYPE
+from elro.hub import (
+    DeviceData,
+    DeviceListener,
+    ElroHub,
+    UnsupportedError,
+    complete_code,
+)
 from elro.k1.api import K1
 from elro.k1.command import (
     GET_ALL_EQUIPMENT_STATUS,
@@ -16,18 +26,28 @@ from elro.k1.command import (
     TEST_ALARM_ALT,
     CommandAttributes,
 )
-from elro.utils import update_state_data
+from elro.utils import get_device_states, update_state_data
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class K1Hub(ElroHub):
     """Elro Connects K1 (SF40GA) hub."""
+
+    supports_push = True
 
     def __init__(
         self, host: str, hub_id: str, port: int = 1025, api_key: str | None = None
     ) -> None:
         """Initialize the hub."""
         self.api = K1(host, hub_id, port, api_key)
+        self.api.status_callback = self._handle_status
         self._devices: dict[int, DeviceData] = {}
+        self._names: dict[int, DeviceData] = {}
+        self._listeners: list[DeviceListener] = []
+        # The last status of each device, numbered in the order they came in
+        self._reports = 0
+        self._last_reports: dict[int, tuple[int, DeviceData]] = {}
 
     async def connect(self) -> None:
         """Connect to the hub."""
@@ -39,15 +59,55 @@ class K1Hub(ElroHub):
 
     async def get_devices(self) -> dict[int, DeviceData]:
         """Return the devices by device id."""
+        started = self._reports
         devices = await self.api.async_process_command(GET_ALL_EQUIPMENT_STATUS) or {}
-        names = await self.api.async_process_command(GET_DEVICE_NAMES)
+        names = await self.api.async_process_command(GET_DEVICE_NAMES) or {}
+        # An alarm can come in after the answer about the device
+        devices.update(
+            {
+                device_id: dict(state)
+                for device_id, (number, state) in self._last_reports.items()
+                if number > started
+            }
+        )
         # Devices without a status, like unsupported types, are not reported
         update_state_data(
             devices,
-            {key: value for key, value in (names or {}).items() if key in devices},
+            {key: value for key, value in names.items() if key in devices},
         )
+        self._names = names
         self._devices = devices
         return devices
+
+    def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
+        """Call the listener on updates, return a remove function."""
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    def _handle_status(self, record: dict[str, Any], requested: bool) -> None:
+        """Keep a status that the hub sent, and report it if it is news."""
+        try:
+            states = get_device_states([record])
+        except (KeyError, TypeError, ValueError) as err:
+            # A request for the status raises the error
+            _LOGGER.debug("Ignoring invalid status %s: %r", record, err)
+            return
+        for device_id, state in states.items():
+            _, known = self._last_reports.get(device_id, (0, None))
+            self._reports += 1
+            self._last_reports[device_id] = (self._reports, state)
+            # get_devices returns the answers to its request. Report a new state
+            # right away, the next status can come before get_devices returns
+            if requested and (
+                known is None or known[ATTR_DEVICE_STATE] == state[ATTR_DEVICE_STATE]
+            ):
+                continue
+            for listener in tuple(self._listeners):
+                try:
+                    listener(device_id, state | self._names.get(device_id, {}))
+                except Exception:
+                    # Other listeners, and the hub, still need this status
+                    _LOGGER.exception("Error in a listener for device %s", device_id)
 
     async def test_alarm(self, device_id: int) -> None:
         """Start a test of the alarm of a device."""

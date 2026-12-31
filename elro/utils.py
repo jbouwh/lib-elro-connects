@@ -5,7 +5,8 @@ from __future__ import annotations
 import collections
 import json
 import logging
-from typing import Any
+import re
+from typing import Any, NamedTuple
 
 from elro.device import (
     ATTR_DEVICE_STATE,
@@ -311,6 +312,61 @@ def decode_device_status(device_type: str, status: str) -> dict[str, Any]:
     if device_type == DeviceType.TEMPERATURE_SENSOR.name:
         data.update(_temperature_sensor_state(status))
     return data
+
+
+# Whole bytes, a missing character would shift the fields
+_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+
+
+class StatusReport(NamedTuple):
+    """The status in an alarm message, with the type code of the device."""
+
+    device_id: int
+    type_code: str
+    status: str
+
+
+def parse_alarm_report(message: Any) -> StatusReport | None:
+    """Parse the hex message that a K1 or K2 hub sends for an alarm.
+
+    Layout, confirmed with the test button of a fire alarm on a K1 and of a smoke
+    alarm on a GS198A-C hub (K2):
+      [0:4]    "000B" (K1) or "000C" (K2), probably the number of bytes after it
+      [4:6]    event type: "AC" = scene, "BC" = reminder, else an event
+               ("AD" on the K1, "A1" on the K2)
+      [6:10]   device ID, 0 for an event of the hub itself
+      [10:14]  type code of the device
+      [14:22]  the 8-char device status, [14:24] for a repeater (not confirmed)
+      the rest unknown, probably a checksum
+
+    Returns None for an event that is not about a device, and raises ValueError
+    if the message cannot be decoded.
+    """
+    if not isinstance(message, str) or not _HEX_BYTES.fullmatch(message):
+        raise ValueError("not a string of hex bytes")
+    if len(message) < 6:
+        raise ValueError("too short")
+    if message[4:6].upper() in {"AC", "BC"}:
+        return None
+    if len(message) < 10:
+        raise ValueError("too short")
+    if (device_id := int(message[6:10], 16)) == 0:
+        return None
+
+    type_code = message[10:14]
+    end = 24 if type_code.endswith("401") else 22
+    if len(message) < end:
+        raise ValueError("too short")
+    if type_code.upper() == "FFFF":
+        raise ValueError("no device type")
+    return StatusReport(device_id, type_code, message[14:end])
+
+
+def hide_hub_id(message: Any, hub_id: str) -> str:
+    """Return a message for the log, that people share, without the ID of the hub."""
+    # Also hide it without its prefix
+    pattern = re.escape(hub_id.removeprefix("ST_"))
+    return re.sub(pattern, "***", repr(message), flags=re.IGNORECASE)
 
 
 def _temperature_sensor_state(device_status: str) -> dict[str, Any]:

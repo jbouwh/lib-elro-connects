@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
 import logging
 from typing import Any, TypedDict, cast
 
 from elro.hub import HubConnectionError
 from elro.k1.command import ACK_APP, CMD_CONNECT, Command, CommandAttributes
-from elro.utils import validate_json
+from elro.utils import hide_hub_id, parse_alarm_report, validate_json
 
 ATTR_BIND = "BIND"
 ATTR_KEY = "KEY"
@@ -22,18 +22,43 @@ TIME_OUT = 10
 INTERVAL = 5
 UDP_PORT_NO = 1025
 
+# Frames with the status of a device, which the K1 also sends on its own
+STATUS_COMMANDS = (Command.DEVICE_STATUS_UPDATE, Command.DEVICE_ALARM_TRIGGER)
+
+# Called with the status of a device, and if it is an answer to a request
+StatusCallback = Callable[[dict[str, Any], bool], None]
+
 _LOGGER = logging.getLogger(__name__)
+
+
+def status_record(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the data of a status frame, with the fields of a status update.
+
+    Returns None for an event that is not about a device, and raises ValueError
+    if an alarm cannot be decoded.
+    """
+    if data["cmdId"] != Command.DEVICE_ALARM_TRIGGER.value:
+        return data
+    if (report := parse_alarm_report(data.get("answer_content"))) is None:
+        return None
+    return data | {
+        "device_ID": report.device_id,
+        "device_name": report.type_code.upper(),
+        "device_status": report.status,
+    }
 
 
 class K1UDPHandler(asyncio.BaseProtocol):
     """UDP test class."""
 
-    def __init__(self, message, on_con_lost, datagram_data):
+    def __init__(self, message, on_con_lost, on_datagram):
         """Initialize the protocol."""
         self.message = message
         self.on_con_lost = on_con_lost
         self._transport = None
-        self.datagram_data = datagram_data
+        self._on_datagram = on_datagram
+        # The datagrams for a request that waits for them, None at the end
+        self.replies: asyncio.Queue[bytes | None] | None = asyncio.Queue()
         self.last_exc = None
 
     def connection_made(self, transport):
@@ -43,8 +68,9 @@ class K1UDPHandler(asyncio.BaseProtocol):
 
     def datagram_received(self, data, addr):
         """Datagram reveived."""
-        if not self.datagram_data.done():
-            self.datagram_data.set_result((data, addr))
+        if self.replies is not None:
+            self.replies.put_nowait(data)
+        self._on_datagram(data, self._transport)
 
     def close_connection(self):
         """Close the connection."""
@@ -59,8 +85,8 @@ class K1UDPHandler(asyncio.BaseProtocol):
         """Handle the loss of the connection."""
         self.last_exc = exc
         self.on_con_lost.set_result(True)
-        if not self.datagram_data.done():
-            self.datagram_data.set_result((None, None))
+        if self.replies is not None:
+            self.replies.put_nowait(None)
 
 
 class K1:
@@ -93,6 +119,36 @@ class K1:
         self._session: dict[str, str] = {}
         self._msg_id = 0
         self._api_key = api_key
+        self.status_callback: StatusCallback | None = None
+        # True while a request waits for the status of the devices
+        self._status_requested = False
+
+    def _handle_datagram(self, datagram: bytes, transport: Any) -> None:
+        """Report and acknowledge a status, also if nobody asked for it."""
+        try:
+            data = validate_json(datagram)["params"]["data"]
+            command = Command(data["cmdId"])
+        except (KeyError, TypeError, ValueError):
+            # Not a status, a request that waits for it raises the error
+            return
+        if command not in STATUS_COMMANDS:
+            return
+        try:
+            record = status_record(data)
+        except ValueError as err:
+            # It can be an alarm, so make sure it does not go unnoticed
+            _LOGGER.warning(
+                "Cannot decode alarm message, please report it: %s (%s)",
+                hide_hub_id(data.get("answer_content"), self._k1_id),
+                err,
+            )
+            record = None
+        if record is not None and self.status_callback is not None:
+            requested = (
+                self._status_requested and command is Command.DEVICE_STATUS_UPDATE
+            )
+            self.status_callback(record, requested)
+        transport.sendto(ACK_APP.encode("utf-8"))
 
     def _close_session(self) -> None:
         """Drop the session and close its socket, the lock must be held."""
@@ -127,10 +183,7 @@ class K1:
         self._loop = asyncio.get_running_loop()
         if not self._loop:
             return
-        on_conn_lost, datagram_data = (
-            self._loop.create_future(),
-            self._loop.create_future(),
-        )
+        on_conn_lost = self._loop.create_future()
         payload = (CMD_CONNECT + self._k1_id).encode("utf-8")
         connected = False
         try:
@@ -138,12 +191,13 @@ class K1:
                 # Close the socket of a session that is still open
                 self._transport.close()
             self._transport, self._protocol = await self._loop.create_datagram_endpoint(  # type: ignore[assignment]
-                lambda: K1UDPHandler(payload, on_conn_lost, datagram_data),
+                lambda: K1UDPHandler(payload, on_conn_lost, self._handle_datagram),
                 remote_addr=self._remoteaddress,
             )
-            await asyncio.wait_for(datagram_data, TIME_OUT)
-            if data := datagram_data.result():
-                _store_session(self, data[0].decode("utf-8"))
+            data = await asyncio.wait_for(self._protocol.replies.get(), TIME_OUT)
+            self._protocol.replies = None
+            if data is not None:
+                _store_session(self, data.decode("utf-8"))
                 connected = True
                 return
             raise K1.K1ConnectionError(
@@ -266,40 +320,49 @@ class K1:
         command = self._prepare_command(command_data)
         contentlist = []
         try:
-            self._protocol.datagram_data = self._loop.create_future()
+            replies = self._protocol.replies = asyncio.Queue()
+            self._status_requested = (
+                Command.DEVICE_STATUS_UPDATE in attributes["receive_types"]
+            )
             self._transport.sendto(command)
             while True:
                 # Run loop until last item
-                await asyncio.wait_for(self._protocol.datagram_data, TIME_OUT)
-                if raw_data := self._protocol.datagram_data.result():
-                    iteration += 1
-                    _LOGGER.debug(
-                        "command attributes: %s received[%s]: %s",
-                        command_data,
-                        iteration,
-                        raw_data[0].decode("utf-8").strip()
-                        if raw_data[0] is not None
-                        else None,
+                raw_data = await asyncio.wait_for(replies.get(), TIME_OUT)
+                if raw_data is None:
+                    raise K1.K1ConnectionError(
+                        f"The connection to hub {self._remoteaddress[0]} was closed."
                     )
-                    self._protocol.datagram_data = self._loop.create_future()
-                    if (
-                        raw_data[0].decode("utf-8").strip().casefold()
-                        == "{ST_answer_OK}".casefold()
-                    ):
-                        continue
-                    data = validate_json(raw_data[0])
-                    params = data["params"]
-                    cmd_id = params["data"]["cmdId"]
-                    content = params["data"].get(attributes["content_field"], "")
-                    if Command(cmd_id) in attributes["receive_types"]:
-                        self._transport.sendto(ACK_APP.encode("utf-8"))
-                        if content == attributes["content_sync_finished"]:
-                            break
-                        contentlist.append(params["data"])
-
-                else:
+                iteration += 1
+                text = raw_data.decode("utf-8").strip()
+                _LOGGER.debug(
+                    "command attributes: %s received[%s]: %s",
+                    command_data,
+                    iteration,
+                    text,
+                )
+                if text.casefold() == "{ST_answer_OK}".casefold():
+                    continue
+                data = validate_json(raw_data)["params"]["data"]
+                received = Command(data["cmdId"])
+                if received not in attributes["receive_types"]:
+                    continue
+                if received not in STATUS_COMMANDS:
+                    # A status is acknowledged when it comes in
                     self._transport.sendto(ACK_APP.encode("utf-8"))
+                if (
+                    data.get(attributes["content_field"], "")
+                    == attributes["content_sync_finished"]
+                ):
                     break
+                if received is Command.DEVICE_ALARM_TRIGGER:
+                    try:
+                        data = status_record(data)
+                    except ValueError:
+                        # Logged when it came in, the other devices are still fine
+                        continue
+                    if data is None:
+                        continue
+                contentlist.append(data)
         except (TimeoutError, ValueError, asyncio.CancelledError) as exception:
             raise K1.K1ConnectionError(
                 "Not received the expected result, cannot connect to "
@@ -311,6 +374,9 @@ class K1:
                 f"Socket error, cannot communicate with hub {self._remoteaddress[0]} "
                 f"with id {self._k1_id}: {exception}"
             ) from exception
+        finally:
+            self._status_requested = False
+            self._protocol.replies = None
         return (
             attributes["content_transformer"](contentlist)
             if attributes["content_transformer"] is not None

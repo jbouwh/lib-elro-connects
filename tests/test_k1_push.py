@@ -1,0 +1,332 @@
+"""Tests for the frames that a K1 sends on its own."""
+
+import asyncio
+import json
+import logging
+from unittest.mock import patch
+
+import pytest
+
+from elro import __main__ as tool
+from elro.command import GET_ALL_EQUIPMENT_STATUS
+from elro.device import STATE_NORMAL, STATE_TEST_ALARM, STATES_ON
+from elro.hub import HubConnectionError
+from elro.k1.hub import K1Hub
+from elro.utils import parse_alarm_report
+
+HUB_ID = "ST_1234567890ab"
+CONNECT_REPLY = b"NAME:%b\nBIND:beef\nKEY:dead\n" % HUB_ID.encode()
+ACK = b"APP_answer_OK"
+
+# Sent by a K1 when the test button of fire alarm 2 was pressed
+ALARM_MESSAGE = "000BAD00020013042317B1EB4E"
+STATUS_ALARM = "042317B1"
+STATUS_CLEAR = "0423AA4D"
+STATUS_LATER = "0464AAFF"
+
+
+def frame(**data):
+    """Return a frame of the K1."""
+    params = {"devTid": HUB_ID, "appTid": [], "data": data}
+    message = {"msgId": 25, "action": "devSend", "params": params}
+    return json.dumps(message).encode() + b"\n"
+
+
+def status(device_id, device_status, device_type="0013"):
+    """Return the frame with the status of a device."""
+    return frame(
+        cmdId=19,
+        device_ID=device_id,
+        device_name=device_type,
+        device_status=device_status,
+    )
+
+
+def name(device_id, text):
+    """Return the frame with the name of a device."""
+    content = f"{device_id:04X}" + (text.rjust(15, "@") + "$").encode().hex()
+    return frame(cmdId=17, answer_content=content)
+
+
+ALARM = frame(cmdId=25, answer_content=ALARM_MESSAGE)
+STATUS_END = status(65535, "OVER", "STATUES")
+NAMES_END = frame(cmdId=17, answer_content="NAME_OVER")
+NAMES = [name(1, "Hall"), name(2, "Attic"), NAMES_END]
+NORMAL = [status(1, "041FAA28"), status(2, STATUS_CLEAR), STATUS_END]
+
+
+class FakeK1(asyncio.DatagramProtocol):
+    """A K1 that sends all frames of an answer at once."""
+
+    def __init__(self):
+        self.statuses = NORMAL
+        self.names = NAMES
+        self.received = []
+        self.client = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def send(self, *frames):
+        """Send frames to the client that connected last."""
+        for data in frames:
+            self.transport.sendto(data, self.client)
+
+    def datagram_received(self, data, addr):
+        self.received.append(data)
+        if data.startswith(b"IOT_KEY?"):
+            self.client = addr
+            self.send(CONNECT_REPLY)
+        elif data != ACK:
+            command = json.loads(data)["params"]["data"]["cmdId"]
+            self.send(*{15: self.statuses, 14: self.names}.get(command, ()))
+
+
+@pytest.fixture
+async def k1():
+    loop = asyncio.get_running_loop()
+    transport, server = await loop.create_datagram_endpoint(
+        FakeK1, local_addr=("127.0.0.1", 0)
+    )
+    yield server
+    transport.close()
+
+
+@pytest.fixture
+async def hub(k1):
+    port = k1.transport.get_extra_info("sockname")[1]
+    hub = K1Hub("127.0.0.1", HUB_ID, port)
+    with patch("elro.k1.api.TIME_OUT", 1):
+        yield hub
+    await hub.disconnect()
+
+
+@pytest.fixture
+def updates(hub):
+    """Return the list of updates that a listener gets."""
+    updates = []
+    hub.add_listener(lambda device_id, data: updates.append((device_id, data)))
+    return updates
+
+
+def states(updates):
+    return [(device_id, data["device_state"]) for device_id, data in updates]
+
+
+async def wait_for(condition):
+    async with asyncio.timeout(2):
+        while not condition():  # noqa: ASYNC110, the server has no event for it
+            await asyncio.sleep(0.001)
+
+
+async def acknowledged(k1):
+    """Wait until the frames of a request are acknowledged, and forget them."""
+    frames = len(k1.statuses) + len(k1.names)
+    await wait_for(lambda: k1.received.count(ACK) >= frames)
+    assert k1.received.count(ACK) == frames
+    k1.received.clear()
+
+
+def test_alarm_message_is_decoded():
+    assert parse_alarm_report(ALARM_MESSAGE) == (2, "0013", STATUS_ALARM)
+    # The example of protocol.md
+    assert parse_alarm_report("000BAD00030013046419A551EA") == (3, "0013", "046419A5")
+
+
+async def test_answers_are_not_reported(hub, updates):
+    assert hub.supports_push
+    for _ in range(2):
+        devices = await hub.get_devices()
+        assert {key: data["name"] for key, data in devices.items()} == {
+            1: "Hall",
+            2: "Attic",
+        }
+    assert updates == []
+
+
+async def test_alarm_between_requests(hub, k1, updates):
+    await hub.get_devices()
+    await acknowledged(k1)
+
+    # The K1 repeated the alarm, missing one is worse than reporting it twice
+    k1.send(ALARM, ALARM, ALARM)
+    await wait_for(lambda: len(k1.received) == 3)
+
+    assert k1.received == [ACK] * 3
+    assert states(updates) == [(2, STATE_TEST_ALARM)] * 3
+    data = updates[0][1]
+    assert data["device_state"] in STATES_ON
+    assert data["device_type"] == "FIRE_ALARM"
+    assert (data["signal"], data["battery"], data["name"]) == (4, 35, "Attic")
+
+
+async def test_status_between_requests(hub, k1, updates):
+    await hub.get_devices()
+    await acknowledged(k1)
+    k1.send(status(2, STATUS_LATER))
+    await wait_for(lambda: k1.received)
+    assert k1.received == [ACK]
+    assert states(updates) == [(2, STATE_NORMAL)]
+    assert updates[0][1]["battery"] == 100
+
+
+async def test_alarm_that_ends_during_a_request(hub, k1, updates):
+    """The listener gets the alarm, get_devices the state after it."""
+    await hub.get_devices()
+    k1.statuses = [
+        status(1, "041FAA28"),
+        status(2, STATUS_ALARM),
+        status(4, "041FAAFF"),
+        status(2, STATUS_CLEAR),
+        STATUS_END,
+    ]
+    devices = await hub.get_devices()
+    assert states(updates) == [(2, STATE_TEST_ALARM), (2, STATE_NORMAL)]
+    assert devices[2]["device_state"] == STATE_NORMAL
+    assert devices.keys() == {1, 2, 4}
+
+
+@pytest.mark.parametrize(
+    ("statuses", "names"),
+    [
+        pytest.param([*NORMAL[:2], ALARM, STATUS_END], NAMES, id="status"),
+        pytest.param(NORMAL, [NAMES[0], ALARM, *NAMES[1:]], id="names"),
+        pytest.param([NORMAL[0], ALARM, STATUS_END], NAMES, id="no other status"),
+    ],
+)
+async def test_alarm_during_a_request(hub, k1, updates, statuses, names):
+    """An older answer does not hide the alarm."""
+    await hub.connect()
+    k1.received.clear()
+    k1.statuses, k1.names = statuses, names
+
+    devices = await hub.get_devices()
+
+    assert states(updates) == [(2, STATE_TEST_ALARM)]
+    assert devices.keys() == {1, 2}
+    assert devices[2]["device_state"] == STATE_TEST_ALARM
+    assert devices[2]["name"] == "Attic"
+    await acknowledged(k1)
+
+    # The next answer is newer than the alarm
+    k1.statuses, k1.names = NORMAL, NAMES
+    assert (await hub.get_devices())[2]["device_state"] == STATE_NORMAL
+    assert states(updates) == [(2, STATE_TEST_ALARM), (2, STATE_NORMAL)]
+
+
+async def test_alarm_during_a_request_of_the_api(hub, k1):
+    """Also without the hub class the request does not fail."""
+    k1.statuses = [*NORMAL[:2], ALARM, STATUS_END]
+    devices = await hub.api.async_process_command(GET_ALL_EQUIPMENT_STATUS)
+    assert devices[2]["device_state"] == STATE_TEST_ALARM
+
+
+async def test_alarm_during_another_command(hub, k1, updates):
+    await hub.get_devices()
+    silence = asyncio.ensure_future(hub.silence_alarm(1))
+    await wait_for(lambda: b'"cmdId": 1,' in k1.received[-1])
+    k1.send(ALARM, frame(cmdId=11, answer_yes_or_no=2))
+    await silence
+    assert states(updates) == [(2, STATE_TEST_ALARM)]
+
+
+@pytest.mark.parametrize(
+    ("content", "warnings"),
+    [
+        pytest.param("000BAD000200", 1, id="too short"),
+        pytest.param(f"no hex {HUB_ID}", 1, id="no hex"),
+        pytest.param(None, 1, id="nothing"),
+        pytest.param("000BAC00020013042317B1EB4E", 0, id="scene"),
+        pytest.param("000BAD00000013042317B1EB4E", 0, id="hub"),
+    ],
+)
+async def test_other_alarm_messages(hub, k1, updates, caplog, content, warnings):
+    """These do not break the request, and a possible alarm is logged."""
+    k1.statuses = [NORMAL[0], frame(cmdId=25, answer_content=content), *NORMAL[1:]]
+    with caplog.at_level(logging.WARNING):
+        devices = await hub.get_devices()
+    assert devices.keys() == {1, 2}
+    assert updates == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == warnings
+    assert all("please report it" in message for message in messages)
+    assert HUB_ID[3:] not in "".join(messages)
+
+
+async def test_other_frames_between_requests(hub, k1, updates):
+    """Frames that cannot be decoded, or are not about a device, are ignored."""
+    await hub.get_devices()
+    k1.send(
+        b"\xff", b"[]", b"{}", STATUS_END, frame(cmdId=999), NAMES[0], status(2, "x")
+    )
+    k1.send(ALARM)
+    await wait_for(lambda: updates)
+    assert states(updates) == [(2, STATE_TEST_ALARM)]
+    assert (await hub.get_devices()).keys() == {1, 2}
+
+
+async def test_listener_that_fails(hub, k1, caplog):
+    updates = []
+
+    def fail(device_id, data):
+        raise RuntimeError("broken")
+
+    hub.add_listener(fail)
+    remove = hub.add_listener(lambda *args: updates.append(args))
+    k1.statuses = [*NORMAL[:2], ALARM, STATUS_END]
+    assert (await hub.get_devices())[2]["device_state"] == STATE_TEST_ALARM
+    assert states(updates) == [(2, STATE_TEST_ALARM)]
+    assert "Error in a listener" in caplog.text
+
+    remove()
+    await acknowledged(k1)
+    k1.send(ALARM)
+    await wait_for(lambda: k1.received)
+    assert len(updates) == 1
+
+
+async def test_update_does_not_change_returned_devices(hub, k1, updates):
+    devices = await hub.get_devices()
+    k1.send(ALARM)
+    await wait_for(lambda: updates)
+    assert devices[2]["device_state"] == STATE_NORMAL
+
+
+async def test_lost_connection_fails_the_request(hub, k1):
+    await hub.connect()
+    k1.statuses = []
+    request = asyncio.ensure_future(hub.get_devices())
+    await wait_for(lambda: b'"cmdId": 15,' in k1.received[-1])
+    hub.api._transport.abort()
+    with pytest.raises(HubConnectionError, match="was closed"):
+        await request
+    k1.statuses = NORMAL
+    assert (await hub.get_devices()).keys() == {1, 2}
+
+
+async def test_watch_shows_the_alarm(k1, capsys):
+    port = k1.transport.get_extra_info("sockname")[1]
+    args = tool.create_parser().parse_args(
+        f"k1 watch --host 127.0.0.1 --id {HUB_ID} --port {port}"
+        " --interval 0.2 --count 1".split()
+    )
+    args.api_key = None
+    watch = asyncio.ensure_future(tool.run_hub(args, tool.Output()))
+    output = ""
+
+    def following():
+        nonlocal output
+        output += capsys.readouterr().out
+        return "Following" in output
+
+    await wait_for(following)
+    k1.send(ALARM)
+    assert await watch == 0
+
+    lines = [line[24:] for line in capsys.readouterr().out.splitlines()]
+    assert lines[0].startswith("push: 2 (Attic): FIRE_ALARM signal=4 battery=35")
+    assert f"device_state={STATE_TEST_ALARM}" in lines[0]
+    # The next answer of the K1 has another state
+    assert lines[1].startswith("push: 2 (Attic): ")
+    assert f"device_state={STATE_NORMAL}" in lines[1]
+    assert lines[2:] == ["poll: no changes"]

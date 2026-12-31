@@ -68,7 +68,7 @@ Disable the integration in Home Assistant while you use the tool:
 | Command | Hub | Description |
 | -- | -- | -- |
 | `devices` | K1, K2 | Show the devices once |
-| `watch` | K1, K2 | Show the devices and follow their state, until you press Ctrl+C |
+| `watch` | K1, K2 | Show the devices and follow their state, until you press Ctrl+C. A line with `push:` is a change that the hub reported |
 | `test DEVICE_ID` | K1, K2 | **Sound the alarm** of a device, and silence it after 10 seconds |
 | `silence DEVICE_ID` | K1, K2 | Silence the alarm of a device |
 | `socket DEVICE_ID on\|off` | K1 | Switch a socket |
@@ -186,10 +186,16 @@ asyncio.run(main())
 | `set_socket(device_id, on)` | K1 | Switch a socket |
 | `send_code(device_id, code)` | K1, K2 | Send a hex code of at most 8 digits to a device. It is not checked, and can sound an alarm |
 | `set_name(device_id, name)` | K1 | Change the name of a device, see the limits below |
-| `add_listener(listener)` | K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
+| `add_listener(listener)` | K1, K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
 
 - `supports_push` is true if the hub reports changes. Keep calling
   `get_devices()` as well, this also keeps the session with a K2 alive.
+- `supports_push` and `add_listener()` work for a K1 from version `0.7.0.0b4`. A
+  test alarm can end before the next `get_devices()`, so use a listener to not miss
+  it. The listener can get the same alarm more than once.
+- A K1 only reported the alarm of the device where it started, not of the linked
+  alarms that sounded after it. This was seen once, with the test button of a fire
+  alarm. What a K1 sends for a real alarm, or at the end of it, is not known yet.
 - Call `get_devices()` before `test_alarm()`, and on a K2 also before
   `silence_alarm()`. The command depends on the type of the device, and an unknown
   device raises `UnsupportedError`.

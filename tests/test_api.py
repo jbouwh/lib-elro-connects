@@ -123,11 +123,12 @@ def help_mock_command_reply(mock_k1_connector, response):
         if req >= len(response):
             # No mock responses left
             return
-        mock_k1_connector._protocol.datagram_received(
-            response[req], mock_k1_connector._remoteaddress
-        )
+        # The next reply can be asked for while this one is received
+        reply = response[req]
         req += 1
-        return
+        mock_k1_connector._protocol.datagram_received(
+            reply, mock_k1_connector._remoteaddress
+        )
 
     mock_k1_connector._transport.sendto.side_effect = sendto
 
