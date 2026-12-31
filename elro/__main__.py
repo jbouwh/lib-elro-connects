@@ -10,11 +10,13 @@ so the output can be shared. Use --show-secrets to show them.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 import contextlib
 from datetime import datetime
 import getpass
+import json
 import logging
 import math
 import os
@@ -26,7 +28,7 @@ from typing import Any
 
 from elro import __version__
 from elro.device import SOCKET
-from elro.hub import DeviceData, ElroHub, HubError, UnsupportedError
+from elro.hub import DeviceData, ElroHub, HubError, UnsupportedError, complete_code
 from elro.k1 import api as k1_api
 from elro.k1.hub import K1Hub
 from elro.k2.gateway import PAIRING_TIMEOUT_SECONDS, discover_gateway, discover_gateways
@@ -110,6 +112,11 @@ class Output:
         if match[4]:
             # Hide it here, and in the lines that follow
             self.hide_connector_id(match[3])
+            for decode in (json.loads, ast.literal_eval):
+                # Other lines can have the text without escapes
+                with contextlib.suppress(ValueError, SyntaxError):
+                    self.hide_connector_id(decode(f"{match[2]}{match[3]}{match[2]}"))
+                    break
             return match[0]
         return f"{match[1]}{match[2]}{HIDDEN}"
 
@@ -392,6 +399,12 @@ class HubTester:
         await self.hub.set_socket(self.args.device_id, self.args.state == "on")
         await self.follow(count=1)
 
+    async def command_send(self) -> None:
+        """Send a code to a device, also to one that the library does not know."""
+        self.out(f"Sending code {self.args.code} to device {self.args.device_id}")
+        await self.hub.send_code(self.args.device_id, self.args.code)
+        await self.follow(count=1)
+
     async def command_rename(self) -> None:
         """Change the name of a device."""
         await self.show_devices()
@@ -437,6 +450,7 @@ COMMANDS: dict[str, Callable[[HubTester], Awaitable[int | None]]] = {
     "test": HubTester.command_test,
     "silence": HubTester.command_silence,
     "socket": HubTester.command_socket,
+    "send": HubTester.command_send,
     "rename": HubTester.command_rename,
     "info": HubTester.command_info,
     "pair": HubTester.command_pair,
@@ -512,6 +526,14 @@ def positive(value: str) -> float:
     if not (math.isfinite(number) and number > 0):
         raise argparse.ArgumentTypeError("must be a number above 0")
     return number
+
+
+def device_code(value: str) -> str:
+    """Return a code for a device with all its digits."""
+    try:
+        return complete_code(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("must have 1 to 8 hex digits") from err
 
 
 def device_name(value: str) -> str:
@@ -618,6 +640,19 @@ def create_parser() -> argparse.ArgumentParser:
             "silence",
             parents=[device, hub_options, polling],
             help="silence the alarm of a device",
+        )
+        send = commands.add_parser(
+            "send",
+            parents=[device, hub_options, polling],
+            help="send a hex code to a device, this can SOUND an alarm",
+            description="Send a hex code to a device and show the state after it. This"
+            " can SOUND an alarm, that is not silenced: use the silence command.",
+        )
+        send.add_argument(
+            "code",
+            type=device_code,
+            help="1 to 8 hex digits, zeros are added to it. For example 0101 switches"
+            " a socket of a K1 on, and 0100 off",
         )
         if model == "k1":
             socket = commands.add_parser(

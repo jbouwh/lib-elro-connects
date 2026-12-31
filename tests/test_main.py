@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+from typing import ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -20,6 +21,7 @@ from elro.k2.gateway import K2Gateway
 from elro.k2.models import GatewayInfo, PairingResult, UpdateSource
 from elro.k2.parser import parse_status_record
 from elro.utils import get_string_from_ascii, set_device_name
+from examples import socket_demo
 
 HUB_ID = "ST_1234567890ab"
 API_KEY = "deadbeef012345678deadbeef0123456"
@@ -78,6 +80,9 @@ class FakeHub(ElroHub):
 
     async def set_name(self, device_id, name):
         self.actions.append(("rename", device_id, name))
+
+    async def send_code(self, device_id, code):
+        self.actions.append(("send", device_id, code))
 
 
 @pytest.fixture
@@ -195,6 +200,15 @@ def test_mask_connector_id_after_its_frame():
     out = tool.Output()
     out.mask('Received plain frame: {"action":"NODE_ACK","devID":"K2_AB1234"}')
     assert out.mask("Discovered K2 devID=K2_AB1234") == "Discovered K2 devID=***"
+
+
+@pytest.mark.parametrize(
+    "frame", [r'{"devID":"K2\\AB\u00e9"}', str({"devID": "K2\\AB\xe9"})]
+)
+def test_mask_connector_id_with_escapes(frame):
+    out = tool.Output()
+    assert "AB" not in out.mask(frame)
+    assert out.mask("Discovery: K2\\AB\xe9 answered") == "Discovery: *** answered"
 
 
 def test_output_with_an_unsupported_character(monkeypatch):
@@ -363,6 +377,9 @@ def test_failed_silence_is_reported(fake_hub, capsys):
         (["socket", "2", "on"], ("socket", 2, True)),
         (["socket", "2", "off"], ("socket", 2, False)),
         (["rename", "1", "Kitchen"], ("rename", 1, "Kitchen")),
+        (["send", "2", "0101"], ("send", 2, "01010000")),
+        # Also to a device that is not reported
+        (["send", "9", "BB000000"], ("send", 9, "BB000000")),
     ],
 )
 def test_actions(fake_hub, args, action):
@@ -419,8 +436,11 @@ def test_unexpected_error_hides_secrets(fake_hub, capsys):
 class K1Server(asyncio.DatagramProtocol):
     """A K1 with one device."""
 
+    codes: ClassVar[list] = []
+
     def connection_made(self, transport):
         self.transport = transport
+        self.codes.clear()
 
     def datagram_received(self, data, addr):
         if data.startswith(b"IOT_KEY?"):
@@ -428,15 +448,18 @@ class K1Server(asyncio.DatagramProtocol):
                 f"NAME:{HUB_ID}\nBIND:{BIND_KEY}\nKEY:{API_KEY}\n".encode(), addr
             )
         elif data != b"APP_answer_OK":
-            command = json.loads(data)["params"]["data"]["cmdId"]
+            request = json.loads(data)["params"]["data"]
+            if request["cmdId"] == 1:
+                self.codes.append((request["device_ID"], request["device_status"]))
             for reply in {
+                1: [{"cmdId": 11, "answer_yes_or_no": 2}],
                 15: [
                     {"cmdId": 19, "device_ID": 1, "device_name": "0013"}
                     | {"device_status": "0464AAFF"},
                     {"cmdId": 19, "device_status": "OVER"},
                 ],
                 14: [{"cmdId": 17, "answer_content": "NAME_OVER"}],
-            }[command]:
+            }[request["cmdId"]]:
                 self.transport.sendto(
                     json.dumps({"params": {"devTid": HUB_ID, "data": reply}}).encode(),
                     addr,
@@ -483,6 +506,24 @@ def test_k1_raw_frames(k1_port, capsys):
     output = capsys.readouterr().out
     assert output.count("sent IOT_KEY?") == 1
     assert API_KEY not in output
+
+
+def test_k1_send(k1_port, capsys):
+    args = ["k1", "send", "3", "0101", *K1_ARGS, "--port", k1_port, *FAST]
+    assert tool.main(args) == 0
+    assert K1Server.codes == [(3, "01010000")]
+    assert "poll: 1 (-): FIRE_ALARM" in capsys.readouterr().out
+
+
+def test_k1_socket_demo(k1_port, capsys, monkeypatch):
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda delay: sleep(min(delay, 0.01)))
+    demo = socket_demo.SocketDemo("127.0.0.1", HUB_ID, int(k1_port))
+    asyncio.run(demo.async_test_socket(3, "0101"))
+    assert K1Server.codes == [(3, "01010000")]
+    output = capsys.readouterr().out
+    assert "Send command 0101 to device with ID: 3" in output
+    assert "1 (None): status=NORMAL data=" in output
 
 
 def test_k1_api_key_is_not_on_the_command_line(monkeypatch):
@@ -567,6 +608,24 @@ def test_k2_alarm_of_a_type_without_shared_data(k2_gateway, capsys):
         (3, "51000000"),
         (3, "50000000"),
     ]
+
+
+@pytest.mark.parametrize("model", ["k1", "k2"])
+@pytest.mark.parametrize("code", ["", "XY", "010100000", "0x01", "01 01"])
+def test_invalid_code(model, code):
+    with pytest.raises(SystemExit):
+        tool.main([model, "send", "1", code, *K1_ARGS])
+
+
+@pytest.mark.parametrize("device_id", [1, 2, 9])
+def test_k2_send(k2_gateway, device_id, capsys):
+    args = ["k2", "send", str(device_id), "02bb", *K2_ARGS, *FAST]
+    assert tool.main(args) == 0
+    k2_gateway.assert_called_once_with(device_id, "02bb0000")
+    output = capsys.readouterr().out
+    assert f"Sending code 02bb0000 to device {device_id}" in output
+    # The state after it
+    assert "poll: 1 (-): FIRE_ALARM" in output
 
 
 def test_k2_device_without_an_alarm(k2_gateway, capsys):

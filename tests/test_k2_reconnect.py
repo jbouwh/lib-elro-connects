@@ -10,6 +10,7 @@ from elro.hub import HubConnectionError
 from elro.k2 import gateway as gateway_mod, transport as transport_mod
 from elro.k2.hub import K2Hub
 from elro.k2.protocol import decrypt_message, encrypt_message
+from examples.socket_demo import K2Demo
 
 HUB_ID = "ST_1234567890"
 OTHER_ID = "ST_0987654321"
@@ -244,3 +245,44 @@ async def test_connect_after_disconnect_during_a_connect(k2, hub):
     await second
     await hub.silence_alarm(1)
     assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
+async def test_command_after_a_cancelled_activation(k2, hub):
+    k2.silent = True
+    update = asyncio.ensure_future(hub.get_devices())
+    await asyncio.sleep(0.05)
+    update.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await update
+    with pytest.raises(HubConnectionError, match="does not respond"):
+        await hub.silence_alarm(1)
+    k2.silent = False
+    await hub.silence_alarm(1)
+    assert await asyncio.wait_for(k2.actions.get(), 2) == SILENCE
+
+
+async def test_send_code(k2, hub):
+    # Also to an unknown device, and after the socket was lost
+    await hub.send_code(9, "0101")
+    assert await asyncio.wait_for(k2.actions.get(), 2) == "01010000"
+    await lose_socket()
+    await hub.send_code(1, "BB000000")
+    assert await asyncio.wait_for(k2.actions.get(), 2) == "BB000000"
+    for code in ("", "xx", "010100000"):
+        with pytest.raises(ValueError, match="hex digits"):
+            await hub.send_code(1, code)
+    await hub.disconnect()
+    with pytest.raises(HubConnectionError):
+        await hub.send_code(1, "0101")
+
+
+async def test_socket_demo(k2, monkeypatch, capsys):
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda delay: sleep(min(delay, 0.2)))
+    demo = K2Demo("127.0.0.1", HUB_ID)
+    await demo.async_test_socket(1, "0101")
+    assert await asyncio.wait_for(k2.actions.get(), 2) == "01010000"
+    output = capsys.readouterr().out
+    assert "Send command 0101 to device with ID: 1" in output
+    assert "1 (None): status=NORMAL data=0464AAFF" in output
+    assert not transport_mod.shared_socket_is_open()

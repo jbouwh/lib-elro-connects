@@ -22,6 +22,7 @@ from elro.hub import (
     ElroHub,
     HubConnectionError,
     UnsupportedError,
+    complete_code,
 )
 from elro.k2.gateway import K2Gateway
 from elro.k2.models import SubDevice, UpdateSource
@@ -156,6 +157,12 @@ class K2Hub(ElroHub):
         """Silence the alarm of a device."""
         await self._action(device_id, "mute_action")
 
+    async def send_code(self, device_id: int, code: str) -> None:
+        """Send a hex code of at most 8 digits to a device."""
+        code = complete_code(code)
+        await self._confirm_session()
+        self.gateway.send_device_action(device_id, code)
+
     def add_listener(self, listener: DeviceListener) -> Callable[[], None]:
         """Call the listener on updates, return a remove function."""
 
@@ -169,13 +176,19 @@ class K2Hub(ElroHub):
         self.gateway.add_update_callback(_update)
         return lambda: self.gateway.remove_update_callback(_update)
 
-    async def _action(self, device_id: int, attribute: str) -> None:
+    async def _confirm_session(self) -> None:
+        """Raise an error if the hub would ignore a command.
+
+        Send the command right after this, without another await.
+        """
         await self._restore_connection()
-        # The hub ignores a command without an error if it is not activated
         if not self.gateway.activated and not await self.gateway.activate():
             raise HubConnectionError(f"Hub {self.gateway.device_name} does not respond")
         if not self._in_use or self.gateway.connection_lost:
             raise HubConnectionError("The connection was closed")
+
+    async def _action(self, device_id: int, attribute: str) -> None:
+        await self._confirm_session()
         # Looked up last, the device can be replaced while waiting for the hub
         device = self.gateway.devices.get(device_id)
         action = getattr(device.profile, attribute) if device else None

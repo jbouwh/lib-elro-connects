@@ -333,6 +333,8 @@ class K2Gateway:
         # the first arming is visible at INFO without the per-minute re-pings
         # spamming the log.
         was_activated = self._activated
+        # Unknown until the ACK, also if this is cancelled
+        self._activated = False
         ping = build_activation(self._device_name)
 
         for attempt in range(1, _ACTIVATION_ATTEMPTS + 1):
@@ -406,7 +408,6 @@ class K2Gateway:
             self._device_name,
             UDP_PORT,
         )
-        self._activated = False
         return False
 
     async def sync_devices(self) -> dict[int, SubDevice]:

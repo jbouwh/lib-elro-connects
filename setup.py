@@ -34,6 +34,16 @@ setup(
     packages=find_packages(include=["elro", "elro.*"]),
     # Mark the package as typed (PEP 561)
     package_data={"elro": ["py.typed"], "elro.k2": ["py.typed", "LICENSE", "NOTICE"]},
+    data_files=[
+        (
+            "share/lib-elro-connects",
+            [
+                "examples/fire_alarm_demo.py",
+                "examples/cloud_login_demo.py",
+                "examples/socket_demo.py",
+            ],
+        )
+    ],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Topic :: Home Automation",

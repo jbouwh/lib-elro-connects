@@ -87,6 +87,9 @@ split-on-trailing-comma = false
 "elro/__main__.py" = [
     "T201", # command line tool
 ]
+"examples/*" = [
+    "T201", # the examples print their results
+]
 "tests/**" = [
     "D", # docstrings are not required in tests
     "S", # bandit checks do not apply to test code
