@@ -12,6 +12,7 @@ from elro.device import (
     ATTR_HUMIDITY,
     ATTR_NAME,
     ATTR_TEMPERATURE,
+    SOCKET,
     STATE_OFFLINE,
     STATE_UNKNOWN,
     device_type_name,
@@ -43,15 +44,27 @@ K2_TYPES = {
     "018": "TEMPERATURE_SENSOR",  # CO2, temperature and humidity
     # The same codes mean something else on the K1
     "109": "PIR_CHECK",
-    "214": "SOCKET",
+    "214": SOCKET,
+    # The app also has the socket types 18 and 19. These are left out, as a hub
+    # reports 018 and 019 for detectors.
+    "218": SOCKET,
 }
+
+# The codes that switch a socket on a K1. That a K2 uses the same ones is an
+# assumption, see "Switching a socket" in protocol_reference.md. If it needs other
+# codes, only change them here.
+SOCKET_ON_CODE = "01010000"
+SOCKET_OFF_CODE = "01000000"
+
+
+def _shared_type(device: SubDevice) -> str | None:
+    """Return the shared type of a K2 sub device, None if it is unknown."""
+    return K2_TYPES.get(device.device_type) or device_type_name(device.device_type)
 
 
 def device_data(device: SubDevice) -> DeviceData | None:
     """Return a K2 sub device in the shared format, None if the type is unknown."""
-    device_type = K2_TYPES.get(device.device_type) or device_type_name(
-        device.device_type
-    )
+    device_type = _shared_type(device)
     if device_type is None:
         return None
     measures = device.temperature_c is not None or device.humidity_pct is not None
@@ -156,6 +169,20 @@ class K2Hub(ElroHub):
     async def silence_alarm(self, device_id: int) -> None:
         """Silence the alarm of a device."""
         await self._action(device_id, "mute_action")
+
+    async def set_socket(self, device_id: int, on: bool) -> None:
+        """Switch a socket on or off.
+
+        This only sends the command, use get_devices to read the state back.
+        """
+        await self._confirm_session()
+        # Looked up last, the device can be replaced while waiting for the hub
+        device = self.gateway.devices.get(device_id)
+        if device is None or _shared_type(device) != SOCKET:
+            raise UnsupportedError(f"Device {device_id} is not a socket")
+        self.gateway.send_device_action(
+            device_id, SOCKET_ON_CODE if on else SOCKET_OFF_CODE
+        )
 
     async def send_code(self, device_id: int, code: str) -> None:
         """Send a hex code of at most 8 digits to a device."""
