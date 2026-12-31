@@ -25,7 +25,7 @@ setup(
     license="MIT Licence",
     author="Jan Bouwhuis",
     author_email="jan@jbsoft.nl",
-    description="Elro Connects P1 API",
+    description="API for the Elro Connects K1 and K2 hubs",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/jbouwh/lib-elro-connects",

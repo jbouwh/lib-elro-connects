@@ -1,97 +1,189 @@
 ![PyPI version](https://badge.fury.io/py/lib-elro-connects.svg)
 
-**NOTE**
+# lib-elro-connects
 
-This project is suppose to provide an API for the Elro connects K1 adapter.
-Support for the Elro Connects K2 adapter is **experimental**, see [K2 support](#k2-support-experimental).
+A Python library for the Elro Connects hubs on your local network:
 
-The code idea is based on the the code of Bas van den Berg https://github.com/dib0/elro_connects.
+- **K1** (SF40GA)
+- **K2** (SF50GA), **experimental**, see [K2 support](#k2-support-experimental)
 
-Aim of this library is to provide a API for the Elro Connects P1 connector. Example code is included.
+It is used by the [Elro Connects integration](https://github.com/jbouwh/ha-elro-connects)
+for Home Assistant. A [command line tool](#command-line-tool) to test a hub is
+included.
 
-The code requires Python 3.12 or higher.
+The K1 code is based on an idea of Bas van den Berg, see
+[elro_connects](https://github.com/dib0/elro_connects).
 
-A PyPi package wil become available. To be installed with:
-`pip install lib-elro-connects`
+## Installation
 
-Kind regards,
+Python 3.12 or higher is required.
 
-Jan Bouwhuis
+```bash
+pip install lib-elro-connects
+```
 
-## Supported Devices by ELRO K1 connects SF40GA
+Add `--pre` to install the latest pre-release.
 
-### Fire alarms
+## Supported devices
 
-- Elro FZ5002R
+These devices are supported with a K1:
 
-### Heat alarms
+| Type | Model |
+| -- | -- |
+| Fire alarm | Elro FZ5002R |
+| Heat alarm | Elro FH3801R |
+| CO alarm | Elro FC4801R |
+| Water alarm | Elro FW3801R |
+| Window and door sensor | Elro SF40MA11 |
 
-- Elro FH3801R
+The BASE smart home gateway SWM188A and the Siterwell GS198 might work as a K1.
+Both have not been tested.
 
-### CO alarms
+## Command line tool
 
-- Elro FC4801R
+`python -m elro` tests a K1 or a K2. It is available from version `0.7.0.0b3`.
 
-### Water alarms
+A K1 needs its IP address and its connector ID, which starts with `ST_`:
 
-- Elro FW3801R
+```bash
+python -m elro k1 devices --host 192.168.1.10 --id ST_xxxxxxxxxxxx
+```
 
-### Window and Door sensors
+A K2 is searched for on the network. If it is not found, use `--host` and
+`--id` as well:
 
-- Elro SF40MA11
+```bash
+python -m elro k2 devices
+```
 
-> lib-elro-connects might will also function on the BASE smart home gateway SWM188A and the SITERWELL GS198. Both have not been tested.
+A K2 needs UDP port 1025. Stop other programs that use it first, for example by
+disabling the integration in Home Assistant.
 
-## One interface for both hubs
+| Command | Hub | Description |
+| -- | -- | -- |
+| `devices` | K1, K2 | Show the devices once |
+| `watch` | K1, K2 | Show the devices and follow their state, until you press Ctrl+C |
+| `test DEVICE_ID` | K1, K2 | **Sound the alarm** of a device, and silence it after 10 seconds |
+| `silence DEVICE_ID` | K1, K2 | Silence the alarm of a device |
+| `socket DEVICE_ID on\|off` | K1 | Switch a socket |
+| `rename DEVICE_ID NAME` | K1 | Change the name of a device |
+| `discover` | K2 | Search for hubs |
+| `info` | K2 | Show information about the hub |
+| `pair` | K2 | Add a new device to the hub |
 
-`K1Hub` (`elro.k1.hub`) and `K2Hub` (`elro.k2.hub`) implement `elro.hub.ElroHub`
-and report devices in the same format:
+Some examples:
+
+```bash
+# Follow the state, and show the frames that are sent and received
+python -m elro k2 watch --raw
+
+# Test the alarm of device 3 for 5 seconds
+python -m elro k1 test 3 --duration 5 --host 192.168.1.10 --id ST_xxxxxxxxxxxx
+
+# Show the options of a command
+python -m elro k1 test -h
+```
+
+`python -m elro cloud` shows the K1 connectors of your Elro Connects account. It
+asks for your username and password. Add `--show-secrets` to see the connector ID
+and API key.
+
+A K1 reports its API key itself. If that key is missing or wrong, add
+`--ask-api-key` to enter it.
+
+### Share the output
+
+Every line has a timestamp. The connector ID, API key and Wi-Fi name are replaced
+by `***`, so you can add the output to an issue. Before you post it:
+
+- Do not use `--show-secrets`.
+- Leave out the command itself, as it can contain your connector ID.
+- Check the rest of the output. It shows the names and states of your devices,
+  like an open door, and the IP address of the hub.
+
+## Use the library
+
+`K1Hub` and `K2Hub` have the same interface, `elro.hub.ElroHub`, and report
+devices in the same format:
 
 ```python
-hub = K1Hub(host, hub_id, api_key=api_key)  # or K2Hub(host, hub_id)
-await hub.connect()
-devices = await hub.get_devices()
-await hub.test_alarm(1)
-await hub.disconnect()
+import asyncio
+
+from elro.hub import HubError
+from elro.k1.hub import K1Hub
+
+
+async def main() -> None:
+    hub = K1Hub("192.168.1.10", "ST_xxxxxxxxxxxx")
+    # For a K2, import K2Hub from elro.k2.hub:
+    # hub = K2Hub("192.168.1.10", "ST_xxxxxxxxxxxx")
+    try:
+        await hub.connect()
+        for device_id, device in (await hub.get_devices()).items():
+            print(device_id, device.get("name"), device["device_state"])
+    except HubError as err:
+        print(f"Failed: {err}")
+    finally:
+        await hub.disconnect()
+
+
+asyncio.run(main())
 ```
+
+| Method | Hub | Description |
+| -- | -- | -- |
+| `connect()`, `disconnect()` | K1, K2 | Open and close the connection |
+| `get_devices()` | K1, K2 | Return the devices by device ID |
+| `test_alarm(device_id)` | K1, K2 | Sound the alarm of a device |
+| `silence_alarm(device_id)` | K1, K2 | Silence the alarm of a device |
+| `set_socket(device_id, on)` | K1 | Switch a socket |
+| `set_name(device_id, name)` | K1 | Change the name of a device, up to 15 characters |
+| `add_listener(listener)` | K2 | Call `listener(device_id, device)` on changes that the hub reports. Returns a function to stop |
+
+- `supports_push` is true if the hub reports changes. Keep calling
+  `get_devices()` as well, this also keeps the session with a K2 alive.
+- Call `get_devices()` before `test_alarm()`, the command depends on the type of
+  the device.
+- The methods raise `HubConnectionError` if the hub cannot be reached, and
+  `UnsupportedError` if the hub or device does not support the action. Both are a
+  `HubError`.
+- `K1Hub` has an optional `api_key`, for a hub that reports a wrong or no key.
 
 The shared code is in `elro/device.py`, `elro/utils.py` and `elro/hub.py`, the
 specifics are in `elro/k1` and `elro/k2`. The `elro.api` and `elro.command`
-imports keep working.
-
-`examples/hub_demo.py` shows the devices of either hub. Both need the connector
-ID (`ST_xxxxxxxxxx`). A K1 also has an API key; use `--api-key` if the hub
-reports a wrong or no key. The K2 uses no API key. Add `--test DEVICE_ID`
-to sound the alarm of one device for a few seconds.
-
-```bash
-python -m examples.hub_demo k1 192.168.1.10 ST_xxxxxxxxxx
-python -m examples.hub_demo k2 192.168.1.10 ST_xxxxxxxxxx
-```
+imports of older versions keep working. The protocols are described in
+[protocol.md](https://github.com/jbouwh/lib-elro-connects/blob/main/protocol.md)
+(K1) and
+[protocol_reference.md](https://github.com/jbouwh/lib-elro-connects/blob/main/elro/k2/protocol_reference.md)
+(K2).
 
 ## Security
 
 A K1 hands out its API key to a client on the local network that asks for it
 with the connector ID. The connector ID of a K1 can also be requested through
-the Elro cloud (see `examples/cloud_login_demo.py`). The key therefore does not
-protect the hub against other devices on that network. This is how the hub works
-and the library cannot change it. Keep the hub on a network you trust, and do
-not share the key or the connector ID.
+the Elro cloud. The key therefore does not protect the hub against other devices
+on that network. This is how the hub works and the library cannot change it. Keep
+the hub on a network you trust, and do not share the key or the connector ID.
 
 The local K2 protocol uses no key at all. The K2 uses a different app, and
 whether its cloud works the same way as for the K1 is unknown.
 
 ## K2 support (experimental)
 
+**Do not rely on a K2 for alarm notifications yet.**
+
 The `elro.k2` package supports the K2 hub (SF50GA) and related hubs over UDP
 port 1025. It is based on
 [elro-connects-k2-protocol](https://github.com/ldebruijn/elro-connects-k2-protocol)
-(Apache-2.0, see `elro/k2/NOTICE`). Hubs that exchange plain JSON, such as the
-Siterwell GS198A-C, are untested.
+(Apache-2.0, see `elro/k2/NOTICE`).
 
-Do not rely on it for alarm notifications yet.
+This library has not been tested with an Elro K2. One user
+[reports](https://github.com/jbouwh/ha-elro-connects/issues/108)
+that a Siterwell GS198A-C works as a K2: 8 fire alarms were found, with their
+name, battery and signal. The alarms themselves did not work: this hub sends an
+alarm in a frame that the library does not process yet, so the state stayed
+`NORMAL` during a test alarm.
 
-```bash
-python -m elro.k2 sync --gateway-ip 192.168.1.10 --device-name ST_xxxxxxxxxx --verbose
-python -m elro.k2 listen --gateway-ip 192.168.1.10 --device-name ST_xxxxxxxxxx --verbose
-```
+Sockets and changing the name of a device are not supported on a K2.
+
+Test results are welcome, see [Share the output](#share-the-output).
